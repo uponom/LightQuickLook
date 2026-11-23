@@ -48,12 +48,20 @@ The source for every release is available under its version tag. The accompanyin
    ```
 
    The two hashes must match.
-3. Open the DMG and drag `LightQuickLook.app` onto the `Applications` shortcut.
-4. Open `/Applications/LightQuickLook.app`. Gatekeeper may block the first attempt because the app is not Developer ID-signed or notarized.
-5. If it is blocked, open System Settings → Privacy & Security, scroll to Security, click **Open Anyway**, then confirm **Open**. Only bypass this warning if you downloaded the app from this repository and accept the unnotarized-build limitation.
-6. Launch LightQuickLook once so Launch Services discovers its embedded extension.
-7. Open System Settings → General → Login Items & Extensions → Quick Look and enable LightQuickLook.
-8. Select a supported file in Finder and press Space.
+3. Open the DMG, but **do not launch `LightQuickLook.app` from the DMG**.
+   Running it there can make macOS register the mounted copy as another
+   extension container.
+4. Drag `LightQuickLook.app` onto the `Applications` shortcut. When upgrading
+   an existing installation, confirm **Replace** so that only one production
+   copy remains in `/Applications`.
+5. Eject the `LightQuickLook` disk image in Finder before launching the app.
+6. Open only the installed copy at `/Applications/LightQuickLook.app`.
+   Gatekeeper may block the first attempt because the app is not Developer
+   ID-signed or notarized.
+7. If it is blocked, open System Settings → Privacy & Security, scroll to Security, click **Open Anyway**, then confirm **Open**. Only bypass this warning if you downloaded the app from this repository and accept the unnotarized-build limitation.
+8. Launch LightQuickLook once so Launch Services discovers its embedded extension.
+9. Open System Settings → General → Login Items & Extensions → Quick Look and enable LightQuickLook.
+10. Select a supported file in Finder and press Space.
 
 The **Open Anyway** option appears only after a blocked launch attempt. A managed Mac may prevent users from overriding Gatekeeper policy.
 
@@ -114,6 +122,34 @@ Verify registration with:
 ```sh
 Scripts/diagnose-quicklook.sh /Applications/LightQuickLook.app
 ```
+
+### Switch between production and development previews
+
+Production and development builds can remain installed together, but only one
+Quick Look extension should be elected at a time. The switch scripts expect:
+
+- `/Applications/LightQuickLook.app` with app identifier
+  `io.github.uponom.LightQuickLook` and extension identifier
+  `io.github.uponom.LightQuickLook.Preview`;
+- `/Applications/LightQuickLook Dev.app` with app identifier
+  `io.github.uponom.LightQuickLook.Dev` and extension identifier
+  `io.github.uponom.LightQuickLook.Dev.Preview`.
+
+Activate the build that should handle Finder previews:
+
+```sh
+Scripts/activate-development.sh
+Scripts/activate-production.sh
+```
+
+Both scripts validate the application and extension identifiers and code
+signatures, elect one provider, ignore the other, reset Quick Look caches, and
+verify the resulting PlugInKit state. They do not build, copy, or delete either
+app; the selected build must already be installed at the expected path.
+Use `--dry-run` to validate and print the operations without changing system
+state. Add `--restart-finder` only if Finder continues to use a preview that was
+already open. Application paths can be overridden for testing with
+`LIGHTQUICKLOOK_PRODUCTION_APP` and `LIGHTQUICKLOOK_DEVELOPMENT_APP`.
 
 ## Troubleshooting
 
