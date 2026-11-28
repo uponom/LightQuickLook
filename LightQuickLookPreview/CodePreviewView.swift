@@ -156,6 +156,13 @@ final class CodePreviewView: NSView {
     private let automaticThemeButton = NSButton(title: "Auto", target: nil, action: nil)
     private let lightThemeButton = NSButton(title: "Light", target: nil, action: nil)
     private let darkThemeButton = NSButton(title: "Dark", target: nil, action: nil)
+    private let aboutTrigger = PreviewHoverRegion()
+    private let aboutCard = PreviewHoverRegion()
+    private static let repositoryURL = "https://github.com/uponom/LightQuickLook"
+    private let aboutLink = NSButton(title: CodePreviewView.repositoryURL, target: nil, action: nil)
+    private let aboutLinkFeedback = NSTextField(labelWithString: "")
+    private var aboutDismissal: Task<Void, Never>?
+    var repositoryPasteboard: NSPasteboard?
     private let tokenIndex = TokenSpanIndex()
     private let maximumHighlightSpans: Int
     private(set) var fontSize = CodePreviewView.defaultFontSize
@@ -173,10 +180,13 @@ final class CodePreviewView: NSView {
     private(set) var viewportRenderingRefreshCount = 0
     private var isApplyingTheme = false
     private var acceptsSystemHotKeys = false
+    private var wantsSystemHotKeys = false
+    private var finderPanelWatch: Task<Void, Never>?
+    private var isHostedPreviewVisible = false
     private let keyDownMonitor = EventMonitorToken()
     private var windowActivationObservers: [NSObjectProtocol] = []
     private lazy var systemHotKeyMonitor = FontSizeHotKeyMonitor { [weak self] action in
-        guard let self, self.acceptsSystemHotKeys else { return }
+        guard let self, self.window?.isKeyWindow == true || self.isForegroundFinderPanel() else { return }
         switch action {
         case .decrease:
             self.adjustFontSize(by: -1)
@@ -274,7 +284,7 @@ final class CodePreviewView: NSView {
             action: #selector(selectDarkTheme(_:))
         )
 
-        let themeControls = NSStackView(views: [automaticThemeButton, lightThemeButton, darkThemeButton])
+        let themeControls = NSStackView(views: [lightThemeButton, darkThemeButton, automaticThemeButton])
         themeControls.orientation = .horizontal
         themeControls.alignment = .centerY
         themeControls.spacing = 4
@@ -284,7 +294,7 @@ final class CodePreviewView: NSView {
         fontControls.alignment = .centerY
         fontControls.spacing = 6
 
-        let controls = NSStackView(views: [themeControls, fontControls])
+        let controls = NSStackView(views: [fontControls, themeControls, aboutTrigger])
         controls.translatesAutoresizingMaskIntoConstraints = false
         controls.orientation = .horizontal
         controls.alignment = .centerY
@@ -302,6 +312,7 @@ final class CodePreviewView: NSView {
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
         addSubview(scrollView)
+        configureAboutCard()
         NSLayoutConstraint.activate([
             controlsBar.leadingAnchor.constraint(equalTo: leadingAnchor),
             controlsBar.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -364,6 +375,113 @@ final class CodePreviewView: NSView {
         applyCurrentTheme()
     }
 
+    private func configureAboutCard() {
+        aboutTrigger.identifier = NSUserInterfaceItemIdentifier("aboutTrigger")
+        aboutTrigger.translatesAutoresizingMaskIntoConstraints = false
+        let question = NSTextField(labelWithString: "?")
+        question.font = .systemFont(ofSize: 14, weight: .semibold)
+        question.textColor = .secondaryLabelColor
+        question.setAccessibilityLabel("About LightQuickLook")
+        question.translatesAutoresizingMaskIntoConstraints = false
+        aboutTrigger.addSubview(question)
+
+        let title = NSTextField(labelWithString: "LightQuickLook")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        let version = Bundle(for: CodePreviewView.self).object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let versionLabel = NSTextField(labelWithString: version.map { "Version \($0)" } ?? "Version unavailable")
+        versionLabel.textColor = .secondaryLabelColor
+        let author = NSTextField(labelWithString: "Yurii Ponomarenko")
+        aboutLink.target = self
+        aboutLink.action = #selector(copySourceRepository(_:))
+        aboutLink.isBordered = false
+        aboutLink.toolTip = "Copy GitHub link to clipboard"
+        aboutLink.setAccessibilityLabel("Copy GitHub link: \(Self.repositoryURL)")
+        aboutLink.attributedTitle = NSAttributedString(string: Self.repositoryURL, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.linkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ])
+        aboutLinkFeedback.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        aboutLinkFeedback.textColor = .secondaryLabelColor
+        aboutLinkFeedback.isHidden = true
+        let content = NSStackView(views: [title, versionLabel, author, aboutLink, aboutLinkFeedback])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 5
+        content.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        content.translatesAutoresizingMaskIntoConstraints = false
+
+        let background = NSBox()
+        background.boxType = .custom
+        background.cornerRadius = 8
+        background.borderWidth = 1
+        background.borderColor = .separatorColor
+        background.fillColor = .windowBackgroundColor
+        background.translatesAutoresizingMaskIntoConstraints = false
+
+        aboutCard.identifier = NSUserInterfaceItemIdentifier("aboutCard")
+        aboutCard.translatesAutoresizingMaskIntoConstraints = false
+        aboutCard.isHidden = true
+        aboutCard.addSubview(background)
+        aboutCard.addSubview(content)
+        // Keep the card in the Quick Look view, above the document. Touching the
+        // anchor's bottom edge gives the pointer a continuous path to the link.
+        addSubview(aboutCard)
+        NSLayoutConstraint.activate([
+            aboutTrigger.widthAnchor.constraint(equalToConstant: 24),
+            aboutTrigger.heightAnchor.constraint(equalToConstant: 24),
+            question.centerXAnchor.constraint(equalTo: aboutTrigger.centerXAnchor),
+            question.centerYAnchor.constraint(equalTo: aboutTrigger.centerYAnchor),
+            aboutCard.topAnchor.constraint(equalTo: aboutTrigger.bottomAnchor),
+            aboutCard.trailingAnchor.constraint(equalTo: aboutTrigger.trailingAnchor),
+            background.topAnchor.constraint(equalTo: aboutCard.topAnchor),
+            background.bottomAnchor.constraint(equalTo: aboutCard.bottomAnchor),
+            background.leadingAnchor.constraint(equalTo: aboutCard.leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: aboutCard.trailingAnchor),
+            content.topAnchor.constraint(equalTo: aboutCard.topAnchor),
+            content.bottomAnchor.constraint(equalTo: aboutCard.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: aboutCard.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: aboutCard.trailingAnchor),
+        ])
+        aboutTrigger.onEnter = { [weak self] in
+            self?.aboutDismissal?.cancel()
+            self?.aboutCard.isHidden = false
+        }
+        aboutCard.onEnter = { [weak self] in self?.aboutDismissal?.cancel() }
+        for region in [aboutTrigger, aboutCard] {
+            region.onExit = { [weak self] in self?.scheduleAboutDismissal() }
+        }
+    }
+
+    private func scheduleAboutDismissal() {
+        guard !aboutTrigger.isHovered, !aboutCard.isHovered else { return }
+        aboutDismissal?.cancel()
+        // AppKit can deliver an exit before the neighbouring region's entry.
+        aboutDismissal = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) }
+            catch { return }
+            self?.dismissAboutCard()
+        }
+    }
+
+    private func dismissAboutCard() {
+        aboutDismissal?.cancel()
+        aboutDismissal = nil
+        aboutTrigger.isHovered = false
+        aboutCard.isHovered = false
+        aboutCard.isHidden = true
+        aboutLinkFeedback.isHidden = true
+    }
+
+    @objc private func copySourceRepository(_ sender: NSButton) {
+        let pasteboard = repositoryPasteboard ?? .general
+        pasteboard.clearContents()
+        aboutLinkFeedback.stringValue = pasteboard.setString(Self.repositoryURL, forType: .string)
+            ? "Link copied to clipboard."
+            : "Couldn’t copy the link."
+        aboutLinkFeedback.isHidden = false
+    }
+
     private func configureFontButton(
         _ button: NSButton,
         identifier: String,
@@ -409,9 +527,11 @@ final class CodePreviewView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        dismissAboutCard()
         removeWindowActivationObservers()
         guard let window else {
             removeKeyboardMonitor()
+            setHostedPreviewVisible(false)
             setSystemHotKeysEnabled(false)
             return
         }
@@ -431,6 +551,9 @@ final class CodePreviewView: NSView {
         windowActivationObservers = transitions.map { transition in
             center.addObserver(forName: transition.name, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    if transition.name == NSWindow.willCloseNotification {
+                        self?.setHostedPreviewVisible(false)
+                    }
                     self?.setSystemHotKeysEnabled(transition.isEnabled)
                 }
             }
@@ -447,11 +570,66 @@ final class CodePreviewView: NSView {
 
     private func setSystemHotKeysEnabled(_ isEnabled: Bool) {
         acceptsSystemHotKeys = isEnabled
-        guard isEnabled else {
-            systemHotKeyMonitor.stop()
-            return
+        refreshSystemHotKeyRegistration()
+    }
+
+    func setHostedPreviewVisible(_ visible: Bool) {
+        isHostedPreviewVisible = visible
+        finderPanelWatch?.cancel()
+        finderPanelWatch = nil
+        refreshSystemHotKeyRegistration()
+        guard visible else { return }
+
+        // Finder owns the floating panel; key-window notifications in the
+        // extension process cannot tell us when that panel has focus.
+        finderPanelWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) }
+                catch { return }
+                guard let self else { return }
+                self.refreshSystemHotKeyRegistration()
+            }
         }
-        systemHotKeyMonitor.start()
+    }
+
+    private func refreshSystemHotKeyRegistration() {
+        let shouldRegister = acceptsSystemHotKeys || isForegroundFinderPanel()
+        guard shouldRegister != wantsSystemHotKeys else { return }
+        wantsSystemHotKeys = shouldRegister
+        if shouldRegister {
+            systemHotKeyMonitor.start()
+        } else {
+            systemHotKeyMonitor.stop()
+        }
+    }
+
+    private func isForegroundFinderPanel() -> Bool {
+        guard isHostedPreviewVisible, window != nil, !isHiddenOrHasHiddenAncestor,
+              let foreground = NSWorkspace.shared.frontmostApplication,
+              foreground.bundleIdentifier == "com.apple.finder",
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                  as? [[String: Any]] else { return false }
+
+        let floatingLevel = Int(CGWindowLevelForKey(.floatingWindow))
+        // Entries are front to back. Only consider Finder's document and
+        // floating windows, not tooltips or other transient overlays.
+        for entry in windows {
+            guard entry[kCGWindowOwnerPID as String] as? Int32 == foreground.processIdentifier,
+                  let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 || layer == floatingLevel,
+                  let rect = entry[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: rect as CFDictionary),
+                  frame.width >= 100, frame.height >= 80 else { continue }
+            return Self.matchesFinderPanel(layer: layer, panelSize: frame.size, previewSize: bounds.size)
+        }
+        return false
+    }
+
+    static func matchesFinderPanel(layer: Int, panelSize: CGSize, previewSize: CGSize) -> Bool {
+        let horizontalChrome = panelSize.width - previewSize.width
+        let verticalChrome = panelSize.height - previewSize.height
+        return layer == Int(CGWindowLevelForKey(.floatingWindow)) &&
+            previewSize.width > 0 && previewSize.height > 0 &&
+            (0...32).contains(horizontalChrome) && (0...80).contains(verticalChrome)
     }
 
     private func installKeyboardMonitor() {
@@ -484,6 +662,7 @@ final class CodePreviewView: NSView {
     }
 
     func reset(message: String = "Loading preview…") {
+        dismissAboutCard()
         displayPlainText(message, requiresSoftWrap: false)
     }
 
@@ -933,9 +1112,43 @@ final class CodePreviewView: NSView {
     }
 
     deinit {
+        finderPanelWatch?.cancel()
         if let token = keyDownMonitor.value {
             NSEvent.removeMonitor(token)
         }
+    }
+}
+
+@MainActor
+private final class PreviewHoverRegion: NSView {
+    var onEnter: (() -> Void)?
+    var onExit: (() -> Void)?
+    var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
+        isHovered = true
+        onEnter?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
+        isHovered = false
+        onExit?()
     }
 }
 

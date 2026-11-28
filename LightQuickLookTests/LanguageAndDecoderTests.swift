@@ -10,6 +10,74 @@ private final class SendableCounter: @unchecked Sendable {
 
 final class LanguageAndDecoderTests: XCTestCase {
     @MainActor
+    func testToolbarOrderAndAboutCardHover() async throws {
+        let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        view.layoutSubtreeIfNeeded()
+        let views = descendants(of: NSView.self, in: view)
+        let order = ["decreaseFontSize", "increaseFontSize", "lightTheme", "darkTheme", "automaticTheme", "aboutTrigger"]
+        let controls = try order.map { identifier in
+            try XCTUnwrap(views.first { $0.identifier?.rawValue == identifier })
+        }
+        let positions = controls.map { $0.convert($0.bounds, to: view).midX }
+        XCTAssertEqual(positions, positions.sorted())
+        XCTAssertEqual(Set(positions).count, order.count)
+
+        let trigger = try XCTUnwrap(controls.last)
+        XCTAssertFalse(trigger is NSButton)
+        let card = try XCTUnwrap(views.first { $0.identifier?.rawValue == "aboutCard" })
+        XCTAssertTrue(card.isHidden)
+        let hover = try XCTUnwrap(NSEvent.enterExitEvent(
+            with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil
+        ))
+        trigger.mouseEntered(with: hover)
+        XCTAssertFalse(card.isHidden)
+        view.layoutSubtreeIfNeeded()
+        let triggerFrame = trigger.convert(trigger.bounds, to: view)
+        XCTAssertEqual(card.frame.maxY, triggerFrame.minY, accuracy: 0.5)
+        XCTAssertEqual(card.frame.maxX, triggerFrame.maxX, accuracy: 0.5)
+        let content = try XCTUnwrap(descendants(of: NSStackView.self, in: card).first)
+        let labels = content.arrangedSubviews.filter { !$0.isHidden }.compactMap { ($0 as? NSTextField)?.stringValue }
+        let bundleVersion = Bundle(for: CodePreviewView.self).object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        XCTAssertEqual(labels, ["LightQuickLook", bundleVersion.map { "Version \($0)" } ?? "Version unavailable", "Yurii Ponomarenko"])
+        let link = try XCTUnwrap(descendants(of: NSButton.self, in: card).first)
+        let repositoryURL = "https://github.com/uponom/LightQuickLook"
+        XCTAssertEqual(link.attributedTitle.string, repositoryURL)
+        let center = link.convert(NSPoint(x: link.bounds.midX, y: link.bounds.midY), to: view)
+        XCTAssertTrue(view.hitTest(center) === link)
+
+        trigger.mouseExited(with: hover)
+        card.mouseEntered(with: hover)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(card.isHidden, "Moving onto the card must keep it open")
+        trigger.mouseEntered(with: hover)
+        card.mouseExited(with: hover)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(card.isHidden, "Entry before exit must also keep the card open")
+        trigger.mouseExited(with: hover)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(card.isHidden)
+        trigger.mouseEntered(with: hover)
+        view.reset()
+        XCTAssertTrue(card.isHidden)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        view.repositoryPasteboard = pasteboard
+        trigger.mouseEntered(with: hover)
+        link.performClick(nil)
+        XCTAssertEqual(pasteboard.string(forType: .string), repositoryURL)
+        XCTAssertFalse(card.isHidden)
+        let confirmation = try XCTUnwrap(descendants(of: NSTextField.self, in: card).first {
+            $0.stringValue == "Link copied to clipboard."
+        })
+        XCTAssertFalse(confirmation.isHidden)
+        view.reset()
+        trigger.mouseEntered(with: hover)
+        XCTAssertTrue(confirmation.isHidden)
+    }
+
+    @MainActor
     func testCodePreviewViewUsesTextKit2BeforeAndAfterContentChanges() throws {
         let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         let scrollView = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
@@ -527,6 +595,19 @@ final class LanguageAndDecoderTests: XCTestCase {
         let controlScroll = try XCTUnwrap(NSEvent(cgEvent: cgEvent))
         scrollView.scrollWheel(with: controlScroll)
         XCTAssertEqual(view.fontSize, CodePreviewView.defaultFontSize + 1)
+    }
+
+    @MainActor
+    func testFinderQuickLookHotKeyScopeRejectsStandardAndUnrelatedWindows() {
+        let preview = CGSize(width: 900, height: 650)
+        let floating = Int(CGWindowLevelForKey(.floatingWindow))
+        let panel = CGSize(width: 910, height: 693)
+        XCTAssertTrue(CodePreviewView.matchesFinderPanel(layer: floating, panelSize: panel, previewSize: preview))
+        XCTAssertFalse(CodePreviewView.matchesFinderPanel(layer: 0, panelSize: panel, previewSize: preview))
+        XCTAssertFalse(CodePreviewView.matchesFinderPanel(layer: floating, panelSize: panel, previewSize: .zero))
+        XCTAssertFalse(CodePreviewView.matchesFinderPanel(
+            layer: floating, panelSize: panel, previewSize: CGSize(width: 300, height: 650)
+        ))
     }
 
     @MainActor

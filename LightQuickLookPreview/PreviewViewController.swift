@@ -155,8 +155,14 @@ final class PreviewViewController: NSViewController, @preconcurrency QLPreviewin
         codeView.appendHighlightBatch(batch)
     }
 
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        codeView.setHostedPreviewVisible(true)
+    }
+
     override func viewWillDisappear() {
         super.viewWillDisappear()
+        codeView.setHostedPreviewVisible(false)
         previewTask?.cancel()
     }
 

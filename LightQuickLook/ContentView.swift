@@ -11,6 +11,9 @@ struct ContentView: View {
             Divider()
             Text("Enable the extension in System Settings → General → Login Items & Extensions → Quick Look.")
                 .fixedSize(horizontal: false, vertical: true)
+            if let repository = URL(string: "https://github.com/uponom/LightQuickLook") {
+                Link("Source code on GitHub", destination: repository)
+            }
         }
         .padding(24)
         .frame(width: 520)

@@ -4,7 +4,7 @@ LightQuickLook treats every previewed file as untrusted bytes.
 
 ## Data flow
 
-The only production data flow is local file bytes → bounded decoding → lexical token classification → native attributed text. The app never executes source, evaluates interpolation, follows file references, resolves Terraform modules, loads Markdown resources, or invokes a shell/interpreter.
+Previewed data flows only from local file bytes → bounded decoding → lexical token classification → native attributed text. The app never executes source, evaluates interpolation, follows file references, resolves Terraform modules, loads Markdown resources, or invokes a shell/interpreter. Clicking the About card's GitHub URL copies only the fixed repository address, never previewed content. The preview extension does not open the browser.
 
 ## Sandbox and entitlements
 
@@ -32,7 +32,7 @@ Reads are capped at 8 MiB. The loader opens the final path without following sym
 
 Syntax highlighting retains at most 250,000 token spans per preview. The highlighter stops producing additional spans when that budget is exhausted; the complete decoded text remains readable, while the remainder is displayed with the base text color. This bounds retained token metadata independently of the byte limit.
 
-The Carbon registrations used for Command-minus and Command-plus exist only while the preview window is the key window. They are removed when that window resigns key status, closes, or the preview view leaves its window, and the action handler independently verifies that the preview window is still active before changing its font size.
+The Carbon registrations for Command-minus and Command-plus are limited to the active preview. Finder owns its Quick Look panel, so the extension also checks that the preview is visible, Finder is frontmost, and its foremost document or floating window matches the preview panel. The check uses window metadata, not screen contents or a global keyboard event monitor. The action rechecks that scope before changing the font size, and registrations stop when the preview is dismissed or leaves the foreground.
 
 ## Release validation and CI
 
