@@ -75,6 +75,8 @@ The preview follows the system appearance using palettes based on VS Code Dark 2
 
 Font size can be changed for the current preview with the `−` and `+` controls above the source, with `⌘−` and `⌘+`, or by scrolling while holding Control. The supported range is 8–32 pt. Scaling updates TextKit 2 font attributes while preserving the existing syntax-token data.
 
+Click **#** to show or hide line numbers. They are off by default, count logical source lines rather than visual wraps, and are not included in copied text. If a long line starts above the viewport, its number appears once next to its visible continuation. The gray numbers and vertical divider appear only when enabled; otherwise the text uses the full preview width. Syntax highlighting follows the visible area as you scroll, within the part of the file loaded for preview.
+
 Hover over `?` in the preview toolbar to see the running extension's version, author, and GitHub URL. Click the URL to copy it to the clipboard, or move away to dismiss the card. The main LightQuickLook app can also open the repository in your browser.
 
 See [Architecture](Docs/ARCHITECTURE.md), [Theming](Docs/THEMING.md), [UTI research](Docs/UTI-Research.md), [Security](Docs/SECURITY.md), the [2026-08-11 security audit](Docs/SECURITY-AUDIT.md), and [Performance](Docs/PERFORMANCE.md).
@@ -166,7 +168,7 @@ already open. Application paths can be overridden for testing with
 - Lexical highlighting is intentionally incomplete and does not validate syntax.
 - Files larger than 8 MiB are truncated in the preview.
 - UTF-8, UTF-8 BOM, UTF-16 LE BOM, UTF-16 BE BOM, and a Windows-1252 fallback are supported; there is no general encoding detector.
-- No line numbers, folding, editing, nested fenced-language highlighting, or extensionless-file registration.
+- No folding, editing, nested fenced-language highlighting, or extensionless-file registration.
 
 ## Uninstall
 

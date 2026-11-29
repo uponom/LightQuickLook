@@ -137,11 +137,49 @@ private final class FontZoomTextView: NSTextView {
 }
 
 @MainActor
+final class LineNumberGutter: NSView {
+    struct Row: Equatable {
+        let number: Int
+        let y: CGFloat
+    }
+
+    var rows: [Row] = [] { didSet { if rows != oldValue { needsDisplay = true } } }
+    var font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+    var color = NSColor.secondaryLabelColor
+    var background = NSColor.textBackgroundColor
+    var dividerColor = NSColor.separatorColor
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        background.setFill()
+        bounds.intersection(dirtyRect).fill()
+        let pixel = 1 / (window?.backingScaleFactor ?? 1)
+        let divider = NSRect(x: bounds.maxX - pixel, y: bounds.minY, width: pixel, height: bounds.height)
+        dividerColor.setFill()
+        divider.intersection(dirtyRect).fill()
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        for row in rows {
+            let label = String(row.number) as NSString
+            label.draw(at: NSPoint(x: bounds.width - 8 - label.size(withAttributes: attributes).width, y: row.y),
+                       withAttributes: attributes)
+        }
+    }
+}
+
+@MainActor
 final class CodePreviewView: NSView {
     static let defaultFontSize: CGFloat = 13
     static let minimumFontSize: CGFloat = 8
     static let maximumFontSize: CGFloat = 32
     static let themePreferenceDefaultsKey = "previewThemePreference"
+    private static let previewPlainColor: NSColor = {
+        let light = VSCode2026Theme.light.foreground.nsColor
+        let dark = VSCode2026Theme.dark.foreground.nsColor
+        return NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        }
+    }()
 
     private static let preciseScrollStep: CGFloat = 8
     private let userDefaults: UserDefaults
@@ -156,6 +194,15 @@ final class CodePreviewView: NSView {
     private let automaticThemeButton = NSButton(title: "Auto", target: nil, action: nil)
     private let lightThemeButton = NSButton(title: "Light", target: nil, action: nil)
     private let darkThemeButton = NSButton(title: "Dark", target: nil, action: nil)
+    private let lineNumbersButton = NSButton(title: "#", target: nil, action: nil)
+    private let lineGutter = LineNumberGutter()
+    private lazy var lineGutterWidth = lineGutter.widthAnchor.constraint(equalToConstant: 0)
+    private var expandedGutterWidth: CGFloat = 0
+    private var lineIndex: LogicalLineIndex?
+    private var lineIndexTask: Task<Void, Never>?
+    private var lineNumberSource: String?
+    private var sourceLength = 0
+    private var lineNumbersEnabled = false
     private let aboutTrigger = PreviewHoverRegion()
     private let aboutCard = PreviewHoverRegion()
     private static let repositoryURL = "https://github.com/uponom/LightQuickLook"
@@ -164,6 +211,19 @@ final class CodePreviewView: NSView {
     private var aboutDismissal: Task<Void, Never>?
     var repositoryPasteboard: NSPasteboard?
     private let tokenIndex = TokenSpanIndex()
+    private var viewportSession: ViewportHighlightSession?
+    private var viewportHighlightTask: Task<Void, Never>?
+    private var requestedHighlightWindow: Range<Int>?
+    private var installedHighlightWindow: Range<Int>?
+    private(set) var activeHighlightRange: NSRange?
+    private(set) var paintedStorageRange: NSRange?
+    private var lastVisibleHighlightRange: NSRange?
+    private var noticeHighlight: HighlightedRangeBatch?
+    private var viewportFeaturesScheduled = false
+    private var viewportFeaturesSuspended = false
+    private var viewportSettleTask: Task<Void, Never>?
+    private var lastClipBounds: NSRect?
+    private var lastScrollMovement: ContinuousClock.Instant?
     private let maximumHighlightSpans: Int
     private(set) var fontSize = CodePreviewView.defaultFontSize
     private(set) var themePreference: PreviewThemePreference
@@ -294,7 +354,11 @@ final class CodePreviewView: NSView {
         fontControls.alignment = .centerY
         fontControls.spacing = 6
 
-        let controls = NSStackView(views: [fontControls, themeControls, aboutTrigger])
+        configureThemeButton(
+            lineNumbersButton, identifier: "lineNumbers", accessibilityLabel: "Show line numbers",
+            toolTip: "Show or hide line numbers", action: #selector(toggleLineNumbers(_:))
+        )
+        let controls = NSStackView(views: [fontControls, themeControls, lineNumbersButton, aboutTrigger])
         controls.translatesAutoresizingMaskIntoConstraints = false
         controls.orientation = .horizontal
         controls.alignment = .centerY
@@ -312,6 +376,11 @@ final class CodePreviewView: NSView {
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
         addSubview(scrollView)
+        lineGutter.identifier = NSUserInterfaceItemIdentifier("lineNumberGutter")
+        lineGutter.translatesAutoresizingMaskIntoConstraints = false
+        lineGutter.clipsToBounds = true
+        lineGutter.isHidden = true
+        addSubview(lineGutter)
         configureAboutCard()
         NSLayoutConstraint.activate([
             controlsBar.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -330,10 +399,16 @@ final class CodePreviewView: NSView {
             lightThemeButton.heightAnchor.constraint(equalToConstant: 24),
             darkThemeButton.widthAnchor.constraint(equalToConstant: 48),
             darkThemeButton.heightAnchor.constraint(equalToConstant: 24),
+            lineNumbersButton.widthAnchor.constraint(equalToConstant: 30),
+            lineNumbersButton.heightAnchor.constraint(equalToConstant: 24),
             separator.leadingAnchor.constraint(equalTo: leadingAnchor),
             separator.trailingAnchor.constraint(equalTo: trailingAnchor),
             separator.topAnchor.constraint(equalTo: controlsBar.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            lineGutterWidth,
+            lineGutter.leadingAnchor.constraint(equalTo: leadingAnchor),
+            lineGutter.topAnchor.constraint(equalTo: scrollView.topAnchor),
+            lineGutter.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: lineGutter.trailingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.topAnchor.constraint(equalTo: separator.bottomAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
@@ -364,6 +439,9 @@ final class CodePreviewView: NSView {
             }
         }
         scrollView.documentView = textView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(clipBoundsChanged),
+                                               name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
         scrollView.controlScrollHandler = { [weak self] event in
             self?.handleControlScroll(event)
         }
@@ -663,7 +741,7 @@ final class CodePreviewView: NSView {
 
     func reset(message: String = "Loading preview…") {
         dismissAboutCard()
-        displayPlainText(message, requiresSoftWrap: false)
+        displayPlainText(message, requiresSoftWrap: false, numberedSource: "")
     }
 
     func replace(with first: HighlightedChunk) {
@@ -696,16 +774,389 @@ final class CodePreviewView: NSView {
         ))
     }
 
-    func displayPlainText(_ text: String, requiresSoftWrap: Bool) {
+    func displayPlainText(_ text: String, requiresSoftWrap: Bool, numberedSource: String? = nil) {
+        suspendViewportFeatures()
+        viewportFeaturesSuspended = false
+        viewportSession = nil
+        installedHighlightWindow = nil
+        activeHighlightRange = nil
+        paintedStorageRange = nil
+        lastVisibleHighlightRange = nil
+        noticeHighlight = nil
+        lineIndex = nil
+        lineGutter.rows = []
+        let source = numberedSource ?? text
+        lineNumberSource = source
+        sourceLength = source.utf16.count
+        // Size once per document so the async index does not trigger a second
+        // layout pass or move the divider when its results arrive.
+        let digits = max(3, String(sourceLength + 1).count)
+        let width = (String(repeating: "0", count: digits) as NSString).size(withAttributes: [.font: gutterFont]).width
+        expandedGutterWidth = ceil(width) + 12
+        updateGutterVisibility()
         tokenIndex.reset()
         isHighlightingLimited = false
         configureSoftWrapping(requiresSoftWrap)
         textView.textStorage?.setAttributedString(NSAttributedString(
             string: text,
-            attributes: storageBaseAttributes
+            attributes: [.font: cachedRegularFont, .foregroundColor: Self.previewPlainColor]
         ))
         firstViewportValidationPending = true
-        invalidateAllRenderingAttributes()
+        prepareLineIndexIfNeeded()
+    }
+
+    func startViewportHighlighting(_ session: ViewportHighlightSession, initial: HighlightedRangeBatch?,
+                                   notice: HighlightedRangeBatch? = nil) {
+        viewportSession = session
+        if let layout = textView.textLayoutManager, let content = layout.textContentManager {
+            layout.invalidateRenderingAttributes(for: content.documentRange)
+        }
+        noticeHighlight = notice
+        if let initial {
+            activeHighlightRange = initial.range
+            appendHighlightBatch(initial)
+        }
+        if let notice { appendHighlightBatch(notice); updateStoredNoticeColor() }
+        if let initial {
+            // The first screen should already have colors before the host presents it.
+            paintVisibleHighlight(NSRange(location: initial.range.location, length: min(initial.range.length, 2_048)),
+                                  beforePresentation: true)
+        }
+        scheduleViewportFeatures()
+    }
+
+    func suspendViewportFeatures() {
+        viewportFeaturesSuspended = true
+        viewportHighlightTask?.cancel()
+        viewportHighlightTask = nil
+        requestedHighlightWindow = nil
+        viewportSettleTask?.cancel()
+        viewportSettleTask = nil
+        lastClipBounds = nil
+        lastScrollMovement = nil
+        lineIndexTask?.cancel()
+        lineIndexTask = nil
+    }
+
+    func resumeViewportFeatures() {
+        viewportFeaturesSuspended = false
+        prepareLineIndexIfNeeded()
+        scheduleViewportFeatures()
+    }
+
+    @objc private func toggleLineNumbers(_ sender: NSButton) {
+        lineNumbersEnabled = sender.state == .on
+        updateGutterVisibility()
+        if lineNumbersEnabled {
+            prepareLineIndexIfNeeded()
+        } else {
+            lineIndexTask?.cancel()
+            lineIndexTask = nil
+            lineGutter.rows = []
+        }
+        scheduleViewportFeatures()
+    }
+
+    private func updateGutterVisibility() {
+        lineGutterWidth.constant = lineNumbersEnabled ? expandedGutterWidth : 0
+        lineGutter.isHidden = !lineNumbersEnabled
+    }
+
+    private func prepareLineIndexIfNeeded() {
+        guard lineNumbersEnabled, !viewportFeaturesSuspended, sourceLength > 0,
+              lineIndex == nil, lineIndexTask == nil, let lineNumberSource else { return }
+        let worker = Task.detached(priority: .userInitiated) { try LogicalLineIndex(text: lineNumberSource) }
+        lineIndexTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self else { return }
+            self.lineIndexTask = nil
+            self.lineIndex = result
+            self.scheduleViewportFeatures()
+        }
+    }
+
+    private func updateGutterStyle() {
+        lineGutter.font = gutterFont
+        let dark = activeTheme == .dark
+        lineGutter.color = NSColor(srgbRed: dark ? 0.62 : 0.42, green: dark ? 0.62 : 0.42,
+                                   blue: dark ? 0.62 : 0.42, alpha: 1)
+        lineGutter.dividerColor = NSColor(srgbRed: dark ? 0.34 : 0.76, green: dark ? 0.34 : 0.76,
+                                          blue: dark ? 0.34 : 0.76, alpha: 1)
+        lineGutter.background = activeTheme.background.nsColor
+        lineGutter.needsDisplay = true
+    }
+
+    private var gutterFont: NSFont { .monospacedDigitSystemFont(ofSize: 11, weight: .regular) }
+
+    var visibleLineNumbers: [Int] { lineGutter.rows.map(\.number) }
+
+    private var isScrollInMotion: Bool {
+        guard let lastScrollMovement else { return false }
+        return lastScrollMovement.duration(to: .now) < .milliseconds(90)
+    }
+
+    @objc private func clipBoundsChanged() {
+        guard !viewportFeaturesSuspended, viewportSession != nil || lineNumbersEnabled else { return }
+        let bounds = scrollView.contentView.bounds
+        guard bounds != lastClipBounds else { return }
+        if bounds.minY != (lastClipBounds?.minY ?? 0) { lastScrollMovement = .now }
+        lastClipBounds = bounds
+        scheduleViewportFeatures()
+
+        // Thumb tracking can sample estimated TextKit geometry before the final
+        // visible fragments are positioned. Reconcile once input goes quiet,
+        // even if AppKit sends no further bounds change after mouse-up.
+        viewportSettleTask?.cancel()
+        viewportSettleTask = Task { [weak self] in
+            for (attempt, delay) in [120, 100, 240].enumerated() {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard !Task.isCancelled, let self, !self.viewportFeaturesSuspended,
+                      let manager = self.textView.textLayoutManager else { return }
+                let controller = manager.textViewportLayoutController
+                let translated = self.textView.visibleRect.offsetBy(dx: -self.textView.textContainerOrigin.x,
+                                                                    dy: -self.textView.textContainerOrigin.y)
+                if controller.viewportRange == nil ||
+                    (attempt == 0 && !controller.viewportBounds.intersects(translated)) {
+                    controller.layoutViewport()
+                }
+                // Layout itself can move the clip view and replace this task.
+                guard !Task.isCancelled else { return }
+                self.updateViewportFeatures(manager)
+            }
+            self?.viewportSettleTask = nil
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        scheduleViewportFeatures()
+    }
+
+    private func scheduleViewportFeatures() {
+        guard !viewportFeaturesSuspended,
+              viewportSession != nil || lineNumbersEnabled,
+              lineNumbersEnabled || !isScrollInMotion else { return }
+        guard !viewportFeaturesScheduled else { return }
+        viewportFeaturesScheduled = true
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self else { return }
+            self.viewportFeaturesScheduled = false
+            guard !self.viewportFeaturesSuspended, self.lineNumbersEnabled || !self.isScrollInMotion,
+                  let manager = self.textView.textLayoutManager else { return }
+            if manager.textViewportLayoutController.viewportRange == nil {
+                manager.textViewportLayoutController.layoutViewport()
+            }
+            self.updateViewportFeatures(manager)
+        }
+    }
+
+    private func updateViewportFeatures(_ manager: NSTextLayoutManager) {
+        let controller = manager.textViewportLayoutController
+        guard !viewportFeaturesSuspended, let viewport = controller.viewportRange,
+              let contentManager = manager.textContentManager else { return }
+        let origin = textView.textContainerOrigin
+        let visible = textView.visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
+        var visibleOffsets: NSRange?
+        var rows: [LineNumberGutter.Row] = []
+        var foundVisibleFragment = false
+
+        manager.enumerateTextLayoutFragments(from: viewport.location, options: [.ensuresExtraLineFragment]) { fragment in
+            if fragment.rangeInElement.location.compare(viewport.endLocation) == .orderedDescending { return false }
+            guard fragment.state == .layoutAvailable else { return true }
+            let frame = fragment.layoutFragmentFrame
+            if frame.minY >= visible.maxY { return false }
+            guard frame.maxY > visible.minY,
+                  let fragmentRange = self.nsRange(for: fragment.rangeInElement, contentManager: contentManager) else { return true }
+            foundVisibleFragment = true
+            let lines = fragment.textLineFragments
+
+            // The first visual line of a large paragraph may be thousands of
+            // rows above the viewport. Share the lookup between the gutter and
+            // highlighting; neither needs to walk the wrapped rows.
+            func firstLineEnding(after y: CGFloat) -> Int {
+                var low = 0
+                var high = lines.count
+                while low < high {
+                    let middle = low + (high - low) / 2
+                    if frame.minY + lines[middle].typographicBounds.maxY <= y { low = middle + 1 } else { high = middle }
+                }
+                return low
+            }
+            guard !lines.isEmpty else { return true }
+            let firstVisible = firstLineEnding(after: visible.minY)
+
+            if self.lineNumbersEnabled, let lineIndex = self.lineIndex,
+               fragmentRange.location <= self.sourceLength, firstVisible < lines.count {
+                let firstLine = lines[firstVisible]
+                let y = frame.minY + firstLine.typographicBounds.minY
+                if y < visible.maxY {
+                    let number = lineIndex.lineNumber(at: fragmentRange.location)
+                    if rows.last?.number != number {
+                        let labelHeight = self.lineGutter.font.ascender - self.lineGutter.font.descender
+                        var centeredY = y + (firstLine.typographicBounds.height - labelHeight) / 2
+                        // If only a sliver of the top wrapped row is visible,
+                        // use the next row of the same source line for its label.
+                        if centeredY < visible.minY, firstVisible + 1 < lines.count {
+                            let next = lines[firstVisible + 1].typographicBounds
+                            let nextY = frame.minY + next.minY
+                            if nextY + next.height <= visible.maxY {
+                                centeredY = nextY + (next.height - labelHeight) / 2
+                            }
+                        }
+                        let position = self.lineGutter.convert(NSPoint(x: 0, y: centeredY + origin.y), from: self.textView)
+                        rows.append(.init(number: number, y: position.y))
+                    }
+                }
+            }
+
+            guard self.viewportSession != nil else { return true }
+            var range = fragmentRange
+            if lines.count > 1, let elementRange = fragment.textElement?.elementRange,
+               let element = self.nsRange(for: elementRange, contentManager: contentManager) {
+                // A TextKit paragraph can cover a whole minified document.
+                // Take just its visible wrapped fragments, not the entire line.
+                let first = lines[min(firstVisible, lines.count - 1)].characterRange
+                let last = lines[min(firstLineEnding(after: visible.maxY), lines.count - 1)].characterRange
+                range = NSIntersectionRange(fragmentRange, NSRange(
+                    location: element.location + first.location, length: max(0, NSMaxRange(last) - first.location)
+                ))
+            }
+            if range.length > 0 { visibleOffsets = visibleOffsets.map { NSUnionRange($0, range) } ?? range }
+            return true
+        }
+        if lineNumbersEnabled, foundVisibleFragment { lineGutter.rows = rows }
+        if visibleOffsets == nil, viewportSession != nil,
+           let range = nsRange(for: viewport, contentManager: contentManager),
+           range.length <= PreviewPolicy.initialHighlightUTF16Length {
+            // The range can already describe the new viewport while its
+            // fragments still report estimated or old coordinates after a jump.
+            // A small range is safe to use as-is. A huge wrapped paragraph still
+            // needs the visual line lookup above to pick the right part of it.
+            visibleOffsets = range
+        }
+        if let offsets = visibleOffsets {
+            lastVisibleHighlightRange = offsets
+            updateViewportHighlighting(for: offsets)
+            paintVisibleHighlight(offsets)
+        }
+    }
+
+    private func updateViewportHighlighting(for offsets: NSRange) {
+        guard let session = viewportSession, let window = session.window(around: offsets),
+              window != requestedHighlightWindow else { return }
+        viewportHighlightTask?.cancel()
+        if window == installedHighlightWindow {
+            requestedHighlightWindow = nil
+            viewportHighlightTask = nil
+            return
+        }
+        requestedHighlightWindow = window
+        viewportHighlightTask = Task { [weak self] in
+            let batch = try? await session.highlight(window)
+            guard !Task.isCancelled, let self, self.requestedHighlightWindow == window else { return }
+            self.requestedHighlightWindow = nil
+            self.viewportHighlightTask = nil
+            if let batch {
+                self.installViewportHighlight(batch)
+                self.installedHighlightWindow = window
+            }
+        }
+    }
+
+    private func installViewportHighlight(_ batch: HighlightedRangeBatch) {
+        tokenIndex.reset()
+        isHighlightingLimited = false
+        activeHighlightRange = batch.range
+        if let noticeHighlight { appendHighlightBatch(noticeHighlight) }
+        appendHighlightBatch(batch)
+        if let lastVisibleHighlightRange { paintVisibleHighlight(lastVisibleHighlightRange) }
+    }
+
+    private func editStyleStorage(_ edit: (NSTextStorage) -> Void) {
+        guard let storage = textView.textStorage, let content = textView.textLayoutManager?.textContentManager else { return }
+        content.performEditingTransaction {
+            storage.beginEditing()
+            edit(storage)
+            storage.endEditing()
+        }
+    }
+
+    private func updateStoredNoticeColor() {
+        guard let noticeHighlight else { return }
+        editStyleStorage { self.applyTokenStyles(in: noticeHighlight.range, storage: $0) }
+    }
+
+    private func applyTokenStyles(in range: NSRange, storage: NSTextStorage) {
+        tokenIndex.forEachSpan(intersecting: range) { span in
+            let intersection = NSIntersectionRange(range, span.range)
+            guard intersection.length > 0, let attributes = tokenRenderingAttributes[span.kind] else { return }
+            storage.addAttributes(attributes, range: intersection)
+            if span.kind == .heading { storage.addAttribute(.font, value: cachedHeadingFont, range: intersection) }
+        }
+    }
+
+    private func paintVisibleHighlight(_ visible: NSRange, beforePresentation: Bool = false) {
+        guard let activeHighlightRange else { return }
+        // TextKit edits can cause layout work even for attributes. Keep edits
+        // off the input path; the settle task applies the final viewport once
+        // the scroll pauses. Previously styled text is left intact meanwhile.
+        if !beforePresentation, isScrollInMotion { return }
+        let onscreen = NSIntersectionRange(visible, activeHighlightRange)
+        guard onscreen.length > 0 else { return }
+        if let paintedStorageRange,
+           NSIntersectionRange(onscreen, paintedStorageRange) == onscreen,
+           NSIntersectionRange(activeHighlightRange, paintedStorageRange) == paintedStorageRange { return }
+
+        // A small guard band lets normal scrolling reuse already styled text.
+        // State and token lookahead cover much more than we have to repaint.
+        guard let source = textView.textStorage?.mutableString else { return }
+        var start = max(activeHighlightRange.location, onscreen.location - 4_096)
+        var end = min(NSMaxRange(activeHighlightRange), NSMaxRange(onscreen) + 4_096)
+        // Chunk and line boundaries are already valid. Align the guard band's
+        // arbitrary cut points as well, so no style splits a UTF-16 pair.
+        if start > activeHighlightRange.location, (0xDC00...0xDFFF).contains(source.character(at: start)) { start -= 1 }
+        if end < NSMaxRange(activeHighlightRange), (0xDC00...0xDFFF).contains(source.character(at: end)) { end += 1 }
+        let target = NSRange(location: start, length: end - start)
+        let previous = paintedStorageRange
+        paintedStorageRange = target
+        // Do not hand TextKit one edit spanning a distant old and new viewport.
+        // Real content-manager edits notify the native text view of paint changes
+        // even after AppKit has drawn the scrollbar's initial plain viewport.
+        if let previous, NSIntersectionRange(previous, target).length > 0 {
+            editStyleStorage { storage in
+                for removed in self.difference(previous, subtracting: target) {
+                    self.clearViewportStyles(in: removed, storage: storage)
+                }
+                for added in self.difference(target, subtracting: previous) {
+                    self.applyTokenStyles(in: added, storage: storage)
+                }
+            }
+        } else {
+            if let previous { editStyleStorage { self.clearViewportStyles(in: previous, storage: $0) } }
+            editStyleStorage { self.applyTokenStyles(in: target, storage: $0) }
+        }
+    }
+
+    private func clearViewportStyles(in range: NSRange, storage: NSTextStorage) {
+        // Most lexers use only paint attributes; do not dirty font metrics for
+        // all the other formats when evicting an old color window.
+        storage.addAttribute(.foregroundColor, value: Self.previewPlainColor, range: range)
+        if viewportSession?.canStyleHeadings == true {
+            storage.addAttribute(.font, value: cachedRegularFont, range: range)
+        }
+    }
+
+    private func difference(_ range: NSRange, subtracting other: NSRange) -> [NSRange] {
+        // The caller has checked that the intervals overlap.
+        var result: [NSRange] = []
+        if range.location < other.location {
+            result.append(NSRange(location: range.location, length: other.location - range.location))
+        }
+        if NSMaxRange(range) > NSMaxRange(other) {
+            result.append(NSRange(location: NSMaxRange(other), length: NSMaxRange(range) - NSMaxRange(other)))
+        }
+        return result
     }
 
     @discardableResult
@@ -714,7 +1165,7 @@ final class CodePreviewView: NSView {
         let documentRange = NSRange(location: 0, length: storage.length)
         guard NSIntersectionRange(documentRange, batch.range) == batch.range else { return false }
         let result = tokenIndex.append(batch, maximumCount: maximumHighlightSpans)
-        if result.appendedCount > 0 {
+        if result.appendedCount > 0, viewportSession == nil {
             applyHeadingFonts(in: batch.range)
             // TextKit 2 can cache the base attributes in fragments created before an
             // asynchronous highlight batch arrives. Invalidate that cache, then
@@ -911,12 +1362,20 @@ final class CodePreviewView: NSView {
             let fragmentRange = nsRange(for: fragment.rangeInElement, contentManager: contentManager)
         else { return }
 
-        applyRenderingAttributes(
-            in: fragmentRange,
-            layoutManager: layoutManager,
-            contentManager: contentManager,
-            schedulesViewportRefresh: false
-        )
+        if viewportSession == nil {
+            applyRenderingAttributes(
+                in: fragmentRange,
+                layoutManager: layoutManager,
+                contentManager: contentManager,
+                schedulesViewportRefresh: false
+            )
+        } else if let paintedStorageRange,
+                  NSIntersectionRange(paintedStorageRange, fragmentRange).length == 0 {
+            // TextKit can place different fragments at the same clip position
+            // as its estimates converge. Watch newly realized fragments too,
+            // rather than relying only on clip-bounds notifications.
+            scheduleViewportFeatures()
+        }
 
         if firstViewportValidationPending {
             firstViewportValidationPending = false
@@ -1036,6 +1495,7 @@ final class CodePreviewView: NSView {
                 viewportController.layoutViewport()
             }
             self.textView.needsDisplay = true
+            self.scheduleViewportFeatures()
         }
     }
 
@@ -1045,11 +1505,16 @@ final class CodePreviewView: NSView {
             PreviewPerformance.signposter.endInterval("ApplyFontSize", interval)
         }
         rebuildThemeCache()
+        updateGutterStyle()
         // Font is a layout-affecting attribute. TextKit 2 intentionally ignores
         // it in rendering attributes, which are only for paint-time styling.
         // Update NSTextStorage so both glyph metrics and drawing use the new size.
         applyStorageFonts()
-        invalidateAllRenderingAttributes()
+        if viewportSession == nil {
+            invalidateAllRenderingAttributes()
+        } else {
+            scheduleViewportRenderingRefresh()
+        }
     }
 
     private func updateFontButtonState() {
@@ -1104,14 +1569,28 @@ final class CodePreviewView: NSView {
         }
 
         rebuildThemeCache()
+        updateGutterStyle()
         textView.backgroundColor = activeTheme.background.nsColor
         scrollView.backgroundColor = activeTheme.background.nsColor
         controlsBar.wantsLayer = true
         controlsBar.layer?.backgroundColor = activeTheme.background.nsColor.cgColor
+        if viewportSession != nil {
+            if let painted = paintedStorageRange {
+                editStyleStorage { self.applyTokenStyles(in: painted, storage: $0) }
+            }
+            updateStoredNoticeColor()
+            // The appearance change also affects the unstyled text. Flush only
+            // the viewport, not a document-wide color edit.
+            scheduleViewportRenderingRefresh()
+            return
+        }
         invalidateAllRenderingAttributes()
     }
 
     deinit {
+        viewportHighlightTask?.cancel()
+        viewportSettleTask?.cancel()
+        lineIndexTask?.cancel()
         finderPanelWatch?.cancel()
         if let token = keyDownMonitor.value {
             NSEvent.removeMonitor(token)

@@ -30,7 +30,7 @@ There is no network client/server, automation, camera, microphone, location, con
 
 Reads are capped at 8 MiB. The loader opens the final path without following symbolic links, validates the same descriptor as a regular file, and closes it immediately after loading. BOM checks precede binary heuristics, malformed/unsupported encodings produce a neutral message, and token ranges use overflow-safe bounds checks before attribution. Cancellation is checked during reads and between expensive stages and chunks.
 
-Syntax highlighting retains at most 250,000 token spans per preview. The highlighter stops producing additional spans when that budget is exhausted; the complete decoded text remains readable, while the remainder is displayed with the base text color. This bounds retained token metadata independently of the byte limit.
+Syntax highlighting retains at most 250,000 token spans for the current viewport and nearby text. Scrolling replaces those spans with a new bounded window; earlier text does not consume the new window's budget. The lexer retains compact checkpoints rather than token spans for skipped text, and the full decoded preview stays readable while highlighting catches up.
 
 The Carbon registrations for Command-minus and Command-plus are limited to the active preview. Finder owns its Quick Look panel, so the extension also checks that the preview is visible, Finder is frontmost, and its foremost document or floating window matches the preview panel. The check uses window metadata, not screen contents or a global keyboard event monitor. The action rechecks that scope before changing the font size, and registrations stop when the preview is dismissed or leaves the foreground.
 

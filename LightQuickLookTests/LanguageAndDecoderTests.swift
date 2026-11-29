@@ -14,7 +14,7 @@ final class LanguageAndDecoderTests: XCTestCase {
         let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         view.layoutSubtreeIfNeeded()
         let views = descendants(of: NSView.self, in: view)
-        let order = ["decreaseFontSize", "increaseFontSize", "lightTheme", "darkTheme", "automaticTheme", "aboutTrigger"]
+        let order = ["decreaseFontSize", "increaseFontSize", "lightTheme", "darkTheme", "automaticTheme", "lineNumbers", "aboutTrigger"]
         let controls = try order.map { identifier in
             try XCTUnwrap(views.first { $0.identifier?.rawValue == identifier })
         }
@@ -361,6 +361,311 @@ final class LanguageAndDecoderTests: XCTestCase {
         view.displayPlainText("new", requiresSoftWrap: false)
         XCTAssertEqual(view.highlightedTokenCount, 0)
         XCTAssertFalse(view.isHighlightingLimited)
+    }
+
+    @MainActor
+    func testLineNumbersToggleUsesLogicalLinesAndKeepsSourceUntouched() async throws {
+        let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        let source = "first\r\n\r\n" + String(repeating: "abc ", count: 300) + "\nlast"
+        view.displayPlainText(source, requiresSoftWrap: true)
+        let button = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "lineNumbers" })
+        let gutter = try XCTUnwrap(descendants(of: LineNumberGutter.self, in: view).first)
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        window.layoutIfNeeded()
+        XCTAssertEqual(button.state, .off)
+        XCTAssertEqual(button.title, "#")
+        XCTAssertTrue(view.visibleLineNumbers.isEmpty)
+        XCTAssertTrue(gutter.isHidden)
+        XCTAssertEqual(gutter.frame.width, 0)
+        XCTAssertTrue(gutter.clipsToBounds, "The gutter must not paint over text or controls during a full-window redraw")
+        let initialScrollFrame = scroll.frame
+        let initialContainerWidth = try XCTUnwrap(text.textContainer).containerSize.width
+        button.performClick(nil)
+        for _ in 0..<60 where view.visibleLineNumbers != [1, 2, 3, 4] {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(button.state, .on)
+        XCTAssertEqual(view.visibleLineNumbers, [1, 2, 3, 4])
+        XCTAssertEqual(text.string, source)
+        XCTAssertGreaterThan(gutter.frame.width, 0)
+        XCTAssertFalse(gutter.isHidden)
+        XCTAssertEqual(scroll.frame.minX, initialScrollFrame.minX + gutter.frame.width, accuracy: 0.5)
+        XCTAssertEqual(scroll.frame.maxX, initialScrollFrame.maxX, accuracy: 0.5)
+        XCTAssertLessThan(try XCTUnwrap(text.textContainer?.containerSize.width), initialContainerWidth)
+        let withNumbersFrame = scroll.frame
+        view.adjustFontSize(by: 3)
+        window.layoutIfNeeded()
+        XCTAssertEqual(scroll.frame, withNumbersFrame)
+        for theme in [PreviewThemePreference.light, .dark] {
+            view.setThemePreference(theme, persist: false)
+            for color in [gutter.color, gutter.dividerColor] {
+                let rgb = try XCTUnwrap(color.usingColorSpace(.sRGB))
+                XCTAssertEqual(rgb.redComponent, rgb.greenComponent, accuracy: 0.001)
+                XCTAssertEqual(rgb.redComponent, rgb.blueComponent, accuracy: 0.001)
+                XCTAssertNotEqual(nsColorHex(color), nsColorHex(gutter.background))
+            }
+            let bitmap = try XCTUnwrap(gutter.bitmapImageRepForCachingDisplay(in: gutter.bounds))
+            gutter.cacheDisplay(in: gutter.bounds, to: bitmap)
+            let edge = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide - 1, y: bitmap.pixelsHigh / 2))
+            let interior = try XCTUnwrap(bitmap.colorAt(x: 0, y: bitmap.pixelsHigh / 2))
+            XCTAssertNotEqual(nsColorHex(edge), nsColorHex(interior), "A vertical divider must be drawn at the right edge")
+        }
+        button.performClick(nil)
+        window.layoutIfNeeded()
+        XCTAssertTrue(view.visibleLineNumbers.isEmpty)
+        XCTAssertTrue(gutter.isHidden)
+        XCTAssertEqual(scroll.frame, initialScrollFrame)
+        XCTAssertEqual(text.string, source)
+    }
+
+    @MainActor
+    func testScrollingLoadsNewHighlightWindowAndEvictsOldColors() async throws {
+        let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+        view.setThemePreference(.light, persist: false)
+        let entry = #"{"value":123,"enabled":true}"# + "\n"
+        let source = String(repeating: entry, count: 4_000)
+        let session = ViewportHighlightSession(text: source, language: .json)
+        view.displayPlainText(source, requiresSoftWrap: false)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        window.layoutIfNeeded()
+        let text = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first?.documentView as? NSTextView)
+        view.startViewportHighlighting(session, initial: nil)
+        let propertyColor = VSCode2026Theme.light.color(for: .property).hex
+        for _ in 0..<80 where nsColorHex(view.foregroundColor(atUTF16Offset: 2)) != propertyColor {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: 2)), propertyColor)
+        let nearEnd = entry.utf16.count * 3_990 + 2
+        text.scrollRangeToVisible(NSRange(location: nearEnd, length: 1))
+        for _ in 0..<80 where nsColorHex(view.foregroundColor(atUTF16Offset: nearEnd)) != propertyColor {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: nearEnd)), propertyColor)
+        XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: 2)), VSCode2026Theme.light.foreground.hex)
+        XCTAssertLessThanOrEqual(view.highlightedTokenCount, PreviewPolicy.maximumHighlightSpans)
+        let linesButton = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "lineNumbers" })
+        linesButton.performClick(nil)
+        for _ in 0..<80 where !view.visibleLineNumbers.contains(3_991) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(view.visibleLineNumbers.contains(3_991))
+        text.scrollRangeToVisible(NSRange(location: 2, length: 1))
+        for _ in 0..<80 where nsColorHex(view.foregroundColor(atUTF16Offset: 2)) != propertyColor {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: 2)), propertyColor)
+    }
+
+    @MainActor
+    func testRapidScrollbarJumpsRecolorTheDrawnViewportWithoutMoreInput() async throws {
+        let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+        view.setThemePreference(.light, persist: false)
+        let entry = #"{"id":123,"enabled":true,"name":"quick look regression test"},"# + "\n"
+        let source = "[\n" + String(repeating: entry, count: 95_000) + "null\n]"
+        let session = ViewportHighlightSession(text: source, language: .json)
+        view.displayPlainText(source, requiresSoftWrap: false)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        window.layoutIfNeeded()
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        let clip = scroll.contentView
+        let scroller = try XCTUnwrap(scroll.verticalScroller)
+        view.startViewportHighlighting(session, initial: nil)
+        let propertyColor = VSCode2026Theme.light.color(for: .property).hex
+        for _ in 0..<100 where nsColorHex(view.foregroundColor(atUTF16Offset: 4)) != propertyColor {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: 4)), propertyColor)
+
+        func jump(to fraction: CGFloat) {
+            let height = max(0, text.frame.height - clip.bounds.height)
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: height * fraction))
+            scroll.reflectScrolledClipView(clip)
+        }
+
+        func drawnSyntaxColorPixelCount() throws -> Int {
+            let bounds = NSRect(x: scroll.frame.minX + 18, y: scroll.frame.midY - 50, width: 310, height: 100)
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: bounds))
+            view.cacheDisplay(in: bounds, to: bitmap)
+            var count = 0
+            for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
+                for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    if color.blueComponent - color.redComponent > 0.12,
+                       color.blueComponent - color.greenComponent > 0.05 { count += 1 }
+                }
+            }
+            return count
+        }
+
+        let jumps: [(CGFloat, CGFloat)] = [(0.14, 0.52), (0.84, 0.27), (0.39, 0.78)]
+        for (start, destination) in jumps {
+            // Moving the clip view mimics the scrollbar: unlike scrollRangeToVisible,
+            // this does not pre-layout a known text range or anchor its location.
+            jump(to: start)
+            try await Task.sleep(for: .milliseconds(16))
+            jump(to: destination)
+            let layout = try XCTUnwrap(text.textLayoutManager)
+            let controller = layout.textViewportLayoutController
+            let content = try XCTUnwrap(layout.textContentManager)
+            // Wait for the lexer, without forcing extra layout by capturing a
+            // bitmap or moving the scrollbar again.
+            for _ in 0..<120 {
+                try await Task.sleep(for: .milliseconds(30))
+                guard abs(scroller.doubleValue - destination) < 0.05,
+                      let visible = controller.viewportRange, let painted = view.paintedStorageRange else { continue }
+                let offset = content.offset(from: content.documentRange.location, to: visible.location)
+                let end = content.offset(from: content.documentRange.location, to: visible.endLocation)
+                if NSLocationInRange(offset, painted), end <= NSMaxRange(painted) { break }
+            }
+            // Allow the scheduled rendering refresh to run before inspecting the pixels.
+            try await Task.sleep(for: .milliseconds(35))
+            XCTAssertEqual(scroller.doubleValue, destination, accuracy: 0.05)
+            let viewport = try XCTUnwrap(controller.viewportRange)
+            let offset = content.offset(from: content.documentRange.location, to: viewport.location)
+            let length = content.offset(from: viewport.location, to: viewport.endLocation)
+            let painted = try XCTUnwrap(view.paintedStorageRange)
+            let visibleRange = NSRange(location: offset, length: length)
+            XCTAssertEqual(NSIntersectionRange(painted, visibleRange), visibleRange)
+            XCTAssertLessThan(painted.length, 16_384, "Far-offscreen content must not be styled in text storage")
+            let nearbyProperty = 4 + ((max(offset, 4) - 4 + entry.utf16.count - 1) / entry.utf16.count) * entry.utf16.count
+            let actual = text.textStorage?.attribute(.foregroundColor, at: nearbyProperty, effectiveRange: nil) as? NSColor
+            XCTAssertEqual(actual.flatMap(nsColorHex), propertyColor)
+            let evicted = text.textStorage?.attribute(.foregroundColor, at: 4, effectiveRange: nil) as? NSColor
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                XCTAssertEqual(evicted.flatMap(nsColorHex), VSCode2026Theme.light.foreground.hex)
+            }
+            XCTAssertGreaterThan(try drawnSyntaxColorPixelCount(), 20,
+                                 "The text drawn at scrollbar position \(destination) stayed plain; viewport \(visibleRange), painted \(painted)")
+            XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: 4)), VSCode2026Theme.light.foreground.hex)
+        }
+        XCTAssertLessThanOrEqual(view.highlightedTokenCount, PreviewPolicy.maximumHighlightSpans)
+        let painted = try XCTUnwrap(view.paintedStorageRange)
+        let propertyOffset = 4 + ((max(painted.location, 4) - 4 + entry.utf16.count - 1) / entry.utf16.count) * entry.utf16.count
+        let selection = NSRange(location: propertyOffset, length: 2)
+        text.setSelectedRange(selection)
+        view.setThemePreference(.dark, persist: false)
+        XCTAssertEqual(text.selectedRange(), selection)
+        XCTAssertEqual(text.string, source)
+        XCTAssertEqual((text.textStorage?.attribute(.foregroundColor, at: propertyOffset, effectiveRange: nil) as? NSColor).flatMap(nsColorHex),
+                       VSCode2026Theme.dark.color(for: .property).hex)
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let plain = text.textStorage?.attribute(.foregroundColor, at: 4, effectiveRange: nil) as? NSColor
+            XCTAssertEqual(plain.flatMap(nsColorHex), VSCode2026Theme.dark.foreground.hex)
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertGreaterThan(try drawnSyntaxColorPixelCount(), 20, "Changing theme must redraw without scrolling")
+    }
+
+    @MainActor
+    func testScrollingWithinOneLargeWrappedJSONLine() async throws {
+        let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+        view.setThemePreference(.light, persist: false)
+        // Short tokens ensure that this crosses the old document-wide budget.
+        let source = "[" + String(repeating: "1,", count: 140_000) + "123456789]"
+        let session = ViewportHighlightSession(text: source, language: .json)
+        view.displayPlainText(source, requiresSoftWrap: true)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        window.layoutIfNeeded()
+        let text = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first?.documentView as? NSTextView)
+        view.startViewportHighlighting(session, initial: nil)
+        let lastNumber = source.utf16.count - 3
+        let numberColor = VSCode2026Theme.light.color(for: .number).hex
+        func storedColor() -> UInt32? {
+            (text.textStorage?.attribute(.foregroundColor, at: lastNumber, effectiveRange: nil) as? NSColor).flatMap(nsColorHex)
+        }
+        text.scrollRangeToVisible(NSRange(location: lastNumber, length: 1))
+        for _ in 0..<100 where storedColor() != numberColor {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: lastNumber)), numberColor)
+        XCTAssertEqual(storedColor(), numberColor)
+        XCTAssertLessThanOrEqual(view.highlightedTokenCount, PreviewPolicy.maximumHighlightSpans)
+        XCTAssertNotNil(text.textLayoutManager)
+        let button = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "lineNumbers" })
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
+        let width = scroll.frame.width
+        for _ in 0..<4 {
+            button.performClick(nil)
+            window.layoutIfNeeded()
+            if button.state == .on {
+                XCTAssertLessThan(scroll.frame.width, width)
+            } else {
+                XCTAssertEqual(scroll.frame.width, width)
+            }
+            text.scrollRangeToVisible(NSRange(location: lastNumber, length: 1))
+            for _ in 0..<100 where storedColor() != numberColor {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(storedColor(), numberColor)
+        }
+        XCTAssertEqual(text.string, source)
+    }
+
+    @MainActor
+    func testTogglingNumbersAfterScrollbarJumpLabelsWrappedSourceLineOnce() async throws {
+        let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
+        view.setThemePreference(.light, persist: false)
+        let source = "0\n[" + String(repeating: "1,", count: 140_000) + "2]\ntrue\nfalse"
+        view.displayPlainText(source, requiresSoftWrap: true)
+        view.startViewportHighlighting(ViewportHighlightSession(text: source, language: .json), initial: nil)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        window.layoutIfNeeded()
+        let button = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "lineNumbers" })
+        let gutter = try XCTUnwrap(descendants(of: LineNumberGutter.self, in: view).first)
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        let clip = scroll.contentView
+        let jumps: [CGFloat] = [0.17, 0.68]
+        for fraction in jumps {
+            let y = (text.frame.height - clip.bounds.height) * fraction
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+            scroll.reflectScrolledClipView(clip)
+        }
+        XCTAssertGreaterThan(clip.bounds.minY, 500, "The start of source line 2 must be off-screen")
+        XCTAssertTrue(gutter.isHidden)
+        button.performClick(nil)
+        window.layoutIfNeeded()
+        for _ in 0..<100 where view.visibleLineNumbers != [2] {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(view.visibleLineNumbers, [2])
+        XCTAssertGreaterThan(clip.bounds.minY, 500, "Toggling numbers must not scroll back to the line start")
+        let row = try XCTUnwrap(gutter.rows.first)
+        XCTAssertTrue(gutter.bounds.contains(NSPoint(x: gutter.bounds.midX, y: row.y)))
+        let bitmap = try XCTUnwrap(gutter.bitmapImageRepForCachingDisplay(in: gutter.bounds))
+        gutter.cacheDisplay(in: gutter.bounds, to: bitmap)
+        let background = nsColorHex(gutter.background)
+        // Exclude the right divider; a number must be drawn in the gutter itself.
+        XCTAssertTrue((0..<bitmap.pixelsHigh).contains { y in
+            (0..<max(0, bitmap.pixelsWide - 4)).contains { x in
+                guard let pixel = bitmap.colorAt(x: x, y: y).flatMap(nsColorHex) else { return false }
+                return pixel != background
+            }
+        })
+        text.scrollRangeToVisible(NSRange(location: source.utf16.count - 1, length: 1))
+        for _ in 0..<100 where view.visibleLineNumbers != [2, 3, 4] {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(view.visibleLineNumbers, [2, 3, 4], "The continuation must not shift later source line numbers")
+        XCTAssertEqual(text.string, source)
     }
 
     @MainActor

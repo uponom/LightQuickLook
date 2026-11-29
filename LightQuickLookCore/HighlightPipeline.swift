@@ -135,6 +135,133 @@ public enum HighlightPipeline {
     }
 }
 
+/// Per-document lexer checkpoints. Token spans are returned only for the
+/// requested window; scanning to a new location retains lexer state, not tokens.
+public actor ViewportHighlightSession {
+    private let source: NSString
+    private let language: SourceLanguage
+    public nonisolated var canStyleHeadings: Bool {
+        language == .markdown || language == .toml || language == .ini
+    }
+    private nonisolated let ranges: [NSRange]
+    private var checkpoints: [LexerState] = [.normal]
+
+    public init(text: String, language: SourceLanguage, initial: HighlightedBatchProgress? = nil,
+                chunkLength: Int = PreviewPolicy.initialHighlightUTF16Length) {
+        source = text as NSString
+        self.language = language
+        ranges = text.isEmpty ? [] : TextChunker.ranges(
+            in: text, initialTargetUTF16Length: chunkLength, subsequentTargetUTF16Length: chunkLength
+        )
+        if let initial, initial.batch.range == ranges.first {
+            checkpoints.append(initial.stateAfter)
+        }
+    }
+
+    public nonisolated func window(around visible: NSRange) -> Range<Int>? {
+        guard !ranges.isEmpty, visible.length > 0, visible.location >= 0,
+              visible.location < NSMaxRange(ranges[ranges.count - 1]) else { return nil }
+        func firstEnding(after offset: Int) -> Int {
+            var low = 0
+            var high = ranges.count
+            while low < high {
+                let middle = low + (high - low) / 2
+                if NSMaxRange(ranges[middle]) <= offset { low = middle + 1 } else { high = middle }
+            }
+            return low
+        }
+        let first = firstEnding(after: visible.location)
+        let length = min(visible.length, NSMaxRange(ranges[ranges.count - 1]) - visible.location)
+        let last = firstEnding(after: visible.location + length - 1)
+        let start = max(0, first - 1)
+        return start..<min(ranges.count, last + 2, start + 8)
+    }
+
+    public func highlight(_ window: Range<Int>, maximumSpans: Int = PreviewPolicy.maximumHighlightSpans) throws -> HighlightedRangeBatch {
+        guard !window.isEmpty, window.lowerBound >= 0, window.upperBound <= ranges.count else {
+            return HighlightedRangeBatch(range: NSRange(location: 0, length: 0), spans: [])
+        }
+        let first = min(checkpoints.count - 1, window.lowerBound)
+        var state = checkpoints[first]
+        let lexer = HighlighterFactory.make(for: language)
+        var spans: [TokenSpan] = []
+        for index in first..<window.upperBound {
+            try Task.checkCancellation()
+            let range = ranges[index]
+            let result = lexer.highlight(source.substring(with: range), state: state, cancellation: .currentTask)
+            try Task.checkCancellation()
+            state = result.state
+            if index + 1 == checkpoints.count { checkpoints.append(state) }
+            if index >= window.lowerBound {
+                let budget = max(0, maximumSpans - spans.count)
+                spans.append(contentsOf: result.spans.prefix(budget).map {
+                    TokenSpan(range.location + $0.range.location, $0.range.length, $0.kind)
+                })
+            }
+        }
+        let start = ranges[window.lowerBound].location
+        return HighlightedRangeBatch(
+            range: NSRange(location: start, length: NSMaxRange(ranges[window.upperBound - 1]) - start), spans: spans
+        )
+    }
+}
+
+/// One bit per UTF-16 offset, with rank checkpoints every 512 code units.
+/// Looking up a visible line never scans its text, even for minified documents.
+public struct LogicalLineIndex: Sendable {
+    private static let wordStride = 8
+    private let length: Int
+    private let lineStarts: [UInt64]
+    private let checkpointCounts: [Int]
+    public let count: Int
+
+    public init(text: String) throws {
+        length = text.utf16.count
+        var starts = [UInt64](repeating: 0, count: length / 64 + 1)
+        var count = 1
+        func markStart(_ offset: Int) {
+            starts[offset / 64] |= UInt64(1) << (offset % 64)
+            count += 1
+        }
+        var offset = 0
+        var previous: UInt16 = 0
+        for unit in text.utf16 {
+            if offset.isMultiple(of: 8_192) { try Task.checkCancellation() }
+            // A CR followed by LF counts once, at the end of the pair.
+            if previous == 13 && unit != 10 {
+                markStart(offset)
+            }
+            if unit == 10 || unit == 0x2029 {
+                markStart(offset + 1)
+            }
+            previous = unit
+            offset += 1
+        }
+        if previous == 13 { markStart(offset) }
+        var checkpoints: [Int] = []
+        var previousStarts = 0
+        for (index, word) in starts.enumerated() {
+            if index.isMultiple(of: Self.wordStride) { checkpoints.append(previousStarts) }
+            previousStarts += word.nonzeroBitCount
+        }
+        lineStarts = starts
+        checkpointCounts = checkpoints
+        self.count = count
+    }
+
+    public func lineNumber(at offset: Int) -> Int {
+        let end = min(max(offset, 0), length)
+        let wordIndex = end / 64
+        let checkpoint = wordIndex / Self.wordStride
+        var preceding = checkpointCounts[checkpoint]
+        for index in (checkpoint * Self.wordStride)..<wordIndex {
+            preceding += lineStarts[index].nonzeroBitCount
+        }
+        let mask = UInt64.max >> (63 - end % 64)
+        return 1 + preceding + (lineStarts[wordIndex] & mask).nonzeroBitCount
+    }
+}
+
 public enum TextChunker {
     public static func split(text: String, targetUTF16Length: Int = 256 * 1_024) -> [String] {
         var chunks: [String] = []

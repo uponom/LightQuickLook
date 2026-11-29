@@ -2,10 +2,6 @@ import AppKit
 import QuickLookUI
 import LightQuickLookCore
 
-private enum BackgroundHighlightingControl: Error {
-    case spanLimitReached
-}
-
 @MainActor
 @objc(PreviewViewController)
 final class PreviewViewController: NSViewController, @preconcurrency QLPreviewingController {
@@ -21,20 +17,15 @@ final class PreviewViewController: NSViewController, @preconcurrency QLPreviewin
         previewTask?.cancel()
         codeView.reset()
         previewTask = Task { [weak self] in
-            var completionSent = false
             let preparation = PreviewPerformance.signposter.beginInterval("PreparePreview")
-            var preparationEnded = false
-            defer {
-                if !preparationEnded {
-                    PreviewPerformance.signposter.endInterval("PreparePreview", preparation)
-                }
-            }
+            defer { PreviewPerformance.signposter.endInterval("PreparePreview", preparation) }
             do {
                 let loading = PreviewPerformance.signposter.beginInterval("LoadAndDecode")
                 let document: PreviewDocument
                 let initialHighlight: HighlightedBatchProgress?
+                let viewportSession: ViewportHighlightSession
                 do {
-                    (document, initialHighlight) = try await Task.detached(priority: .userInitiated) {
+                    let worker = Task.detached(priority: .userInitiated) {
                         try Task.checkCancellation()
                         let loadedDocument = try PreviewFileLoader.load(url: url)
                         let firstBatch = try HighlightPipeline.initialBatch(
@@ -42,8 +33,14 @@ final class PreviewViewController: NSViewController, @preconcurrency QLPreviewin
                             language: loadedDocument.language,
                             cancellation: .currentTask
                         )
-                        return (loadedDocument, firstBatch)
-                    }.value
+                        let session = ViewportHighlightSession(
+                            text: loadedDocument.text, language: loadedDocument.language, initial: firstBatch
+                        )
+                        return (loadedDocument, firstBatch, session)
+                    }
+                    (document, initialHighlight, viewportSession) = try await withTaskCancellationHandler {
+                        try await worker.value
+                    } onCancel: { worker.cancel() }
                 } catch {
                     PreviewPerformance.signposter.endInterval("LoadAndDecode", loading)
                     throw error
@@ -69,100 +66,47 @@ final class PreviewViewController: NSViewController, @preconcurrency QLPreviewin
                 let installingText = PreviewPerformance.signposter.beginInterval("InstallPlainText")
                 self.codeView.displayPlainText(
                     displayText,
-                    requiresSoftWrap: document.requiresSoftWrap
+                    requiresSoftWrap: document.requiresSoftWrap,
+                    numberedSource: document.text
                 )
-                var shouldContinueHighlighting = true
-                if let initialHighlight {
-                    shouldContinueHighlighting = self.codeView.appendHighlightBatch(initialHighlight.batch)
-                    PreviewPerformance.event("InitialHighlightInstalled")
-                }
-                if let truncationBatch {
-                    let hasCapacity = self.codeView.appendHighlightBatch(truncationBatch)
-                    shouldContinueHighlighting = shouldContinueHighlighting && hasCapacity
-                }
+                self.codeView.startViewportHighlighting(viewportSession, initial: initialHighlight?.batch, notice: truncationBatch)
+                if initialHighlight != nil { PreviewPerformance.event("InitialHighlightInstalled") }
                 PreviewPerformance.signposter.endInterval("InstallPlainText", installingText)
                 PreviewPerformance.event("PlainTextInstalled")
 
                 // Present the preview only after the small first highlight batch is
-                // installed. Remaining colors continue to arrive incrementally.
+                // installed. Subsequent batches follow the viewport.
                 handler(nil)
-                completionSent = true
                 PreviewPerformance.event("CompletionHandlerCalled")
-                PreviewPerformance.signposter.endInterval("PreparePreview", preparation)
-                preparationEnded = true
 
-                let continuationLocation = initialHighlight.map { NSMaxRange($0.batch.range) } ?? 0
-                let continuationState = initialHighlight?.stateAfter ?? .normal
-                guard continuationLocation < sourceUTF16Length else { return }
-                guard shouldContinueHighlighting else {
-                    PreviewPerformance.event("HighlightSpanLimitReached")
-                    return
-                }
-
-                let highlighting = PreviewPerformance.signposter.beginInterval("BackgroundHighlighting")
-                let worker = Task.detached(priority: .userInitiated) { [self] in
-                    try await HighlightPipeline.enumerateBatchesAsync(
-                        text: document.text,
-                        language: document.language,
-                        startingAtUTF16Location: continuationLocation,
-                        initialState: continuationState,
-                        initialTargetUTF16Length: PreviewPolicy.highlightChunkUTF16Length,
-                        cancellation: .currentTask
-                    ) { batch in
-                        try Task.checkCancellation()
-                        guard await self.appendHighlightBatch(batch) else {
-                            throw BackgroundHighlightingControl.spanLimitReached
-                        }
-                    }
-                }
-                do {
-                    try await withTaskCancellationHandler {
-                        try await worker.value
-                    } onCancel: {
-                        worker.cancel()
-                    }
-                } catch BackgroundHighlightingControl.spanLimitReached {
-                    worker.cancel()
-                    PreviewPerformance.signposter.endInterval("BackgroundHighlighting", highlighting)
-                    PreviewPerformance.event("HighlightSpanLimitReached")
-                    return
-                } catch {
-                    worker.cancel()
-                    PreviewPerformance.signposter.endInterval("BackgroundHighlighting", highlighting)
-                    throw error
-                }
-                PreviewPerformance.signposter.endInterval("BackgroundHighlighting", highlighting)
             } catch is CancellationError {
-                if !completionSent { handler(CancellationError()) }
+                handler(CancellationError())
             } catch TextDecodeError.binary {
+                guard !Task.isCancelled else { handler(CancellationError()); return }
                 self?.codeView.reset(message: "This file appears to contain binary data and cannot be previewed as source text.")
-                if !completionSent { handler(nil) }
+                handler(nil)
             } catch TextDecodeError.unsupportedEncoding {
+                guard !Task.isCancelled else { handler(CancellationError()); return }
                 self?.codeView.reset(message: "This file uses an unsupported or malformed text encoding.")
-                if !completionSent { handler(nil) }
+                handler(nil)
             } catch {
-                if !completionSent {
-                    self?.codeView.reset(message: "The file could not be read.")
-                    handler(error)
-                } else {
-                    PreviewPerformance.event("BackgroundHighlightingFailed")
-                }
+                guard !Task.isCancelled else { handler(CancellationError()); return }
+                self?.codeView.reset(message: "The file could not be read.")
+                handler(error)
             }
         }
-    }
-
-    private func appendHighlightBatch(_ batch: HighlightedRangeBatch) -> Bool {
-        codeView.appendHighlightBatch(batch)
     }
 
     override func viewDidAppear() {
         super.viewDidAppear()
         codeView.setHostedPreviewVisible(true)
+        codeView.resumeViewportFeatures()
     }
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
         codeView.setHostedPreviewVisible(false)
+        codeView.suspendViewportFeatures()
         previewTask?.cancel()
     }
 

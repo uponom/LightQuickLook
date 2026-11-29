@@ -31,6 +31,44 @@ private actor HighlightBatchCollector {
 }
 
 final class HighlighterTests: XCTestCase {
+    func testViewportHighlightingPreservesLexerStateWhenJumpingAndReturning() async throws {
+        let text = "/* start\n" + String(repeating: "inside comment\n", count: 300) + "*/\nreal = true\n"
+        let source = text as NSString
+        let session = ViewportHighlightSession(text: text, language: .terraform, chunkLength: 80)
+        let inside = source.length - 84
+        let nearEnd = try XCTUnwrap(session.window(around: NSRange(location: inside, length: 1)))
+        let batch = try await session.highlight(nearEnd, maximumSpans: 100)
+        XCTAssertTrue(batch.spans.contains { $0.kind == .comment && NSLocationInRange(inside, $0.range) })
+        let property = source.range(of: "true").location
+        let tailWindow = try XCTUnwrap(session.window(around: NSRange(location: property, length: 1)))
+        let tail = try await session.highlight(tailWindow)
+        XCTAssertTrue(tail.spans.contains { $0.kind == .literal && NSLocationInRange(property, $0.range) })
+        let start = try XCTUnwrap(session.window(around: NSRange(location: 0, length: 1)))
+        let prefix = try await session.highlight(start, maximumSpans: 2)
+        XCTAssertLessThanOrEqual(prefix.spans.count, 2)
+        XCTAssertLessThan(NSMaxRange(prefix.range), batch.range.location)
+    }
+
+    func testLogicalLineIndexCountsCRLFAndTrailingBlankLine() throws {
+        let prefix = String(repeating: "🙂\r\n", count: 260)
+        let text = prefix + "a\rb\nc\u{2029}"
+        let index = try LogicalLineIndex(text: text)
+        let end = prefix.utf16.count
+        XCTAssertEqual(index.lineNumber(at: 0), 1)
+        XCTAssertEqual(index.lineNumber(at: 511), 128)
+        XCTAssertEqual(index.lineNumber(at: 512), 129)
+        XCTAssertEqual(index.lineNumber(at: end), 261)
+        XCTAssertEqual(index.lineNumber(at: end + 2), 262)
+        XCTAssertEqual(index.lineNumber(at: end + 4), 263)
+        XCTAssertEqual(index.lineNumber(at: end + 6), 264)
+        XCTAssertEqual(index.count, 264)
+        let longLine = String(repeating: "x", count: 1_000_000)
+        let largeIndex = try LogicalLineIndex(text: longLine + "\r\nlast\r")
+        XCTAssertEqual(largeIndex.lineNumber(at: 999_999), 1)
+        XCTAssertEqual(largeIndex.lineNumber(at: 1_000_002), 2)
+        XCTAssertEqual(largeIndex.lineNumber(at: 1_000_007), 3)
+    }
+
     private func tokenTexts(_ source: String, _ result: HighlightResult, kind: TokenKind) -> [String] {
         let text = source as NSString
         return result.spans.filter { $0.kind == kind }.map { text.substring(with: $0.range) }
