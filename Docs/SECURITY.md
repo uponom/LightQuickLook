@@ -4,7 +4,7 @@ LightQuickLook treats every previewed file as untrusted bytes.
 
 ## Data flow
 
-Previewed data flows only from local file bytes → bounded decoding → lexical token classification → native attributed text. The app never executes source, evaluates interpolation, follows file references, resolves Terraform modules, loads Markdown resources, or invokes a shell/interpreter. Clicking the About card's GitHub URL copies only the fixed repository address, never previewed content. The preview extension does not open the browser.
+Previewed data flows from local file bytes through bounded decoding to native text; the lexer only classifies token ranges and is not required to show the first text. The app never executes source, evaluates interpolation, follows file references, resolves Terraform modules, loads Markdown resources, or invokes a shell/interpreter. Copying selected source is a user action. Clicking the About card's GitHub URL copies only the fixed repository address; the extension does not open the browser. The separate host app has a user-initiated link to the repository in the default browser.
 
 ## Sandbox and entitlements
 
@@ -18,19 +18,20 @@ There is no network client/server, automation, camera, microphone, location, con
 
 ## Privacy properties
 
-- network requests: none;
+- network requests by the app or extension: none;
 - telemetry, analytics, advertisements, crash-reporting SDKs: none;
 - accounts and identifiers: none;
 - update checks and background services: none;
+- UI preferences: the theme is stored locally in `UserDefaults`; previewed file contents are not stored there;
 - third-party runtime dependencies: zero;
 - third-party build dependencies: zero;
 - copied external source files: zero.
 
 ## Defensive behavior
 
-Reads are capped at 8 MiB. The loader opens the final path without following symbolic links, validates the same descriptor as a regular file, and closes it immediately after loading. BOM checks precede binary heuristics, malformed/unsupported encodings produce a neutral message, and token ranges use overflow-safe bounds checks before attribution. Cancellation is checked during reads and between expensive stages and chunks.
+Reads are capped at 8 MiB. The loader opens the final path without following symbolic links, validates that same descriptor as a regular file, and closes it at the end of loading. The optional early prefix uses the same descriptor and decoder checks, avoids displaying an incomplete Unicode scalar, and does not make a provisional decision to fall back to Windows-1252. Full decoding is authoritative. Unsupported or binary input produces a neutral message. Token ranges are bounds-checked before attribution, and changing files or dismissing the preview cancels obsolete reads and highlighting.
 
-Syntax highlighting retains at most 250,000 token spans for the current viewport and nearby text. Scrolling replaces those spans with a new bounded window; earlier text does not consume the new window's budget. The lexer retains compact checkpoints rather than token spans for skipped text, and the full decoded preview stays readable while highlighting catches up.
+Syntax highlighting retains at most 250,000 token spans for the current viewport and nearby text. Scrolling replaces that window; earlier text does not consume the new window's budget. The lexer retains checkpoints rather than token spans for skipped text. Eligible large documents use indexed layout, while non-indexed text uses native layout with suspicious-content protection enabled. The read and token caps are not a hard memory or latency limit for layout; see the [large wrapped line measurements](PERFORMANCE.md#progressive-startup-and-indexed-scrolling-150).
 
 The Carbon registrations for Command-minus and Command-plus are limited to the active preview. Finder owns its Quick Look panel, so the extension also checks that the preview is visible, Finder is frontmost, and its foremost document or floating window matches the preview panel. The check uses window metadata, not screen contents or a global keyboard event monitor. The action rechecks that scope before changing the font size, and registrations stop when the preview is dismissed or leaves the foreground.
 
@@ -43,20 +44,23 @@ The Carbon registrations for Command-minus and Command-plus are limited to the a
 - have Hardened Runtime in their CodeDirectory flags;
 - have matching bundle versions and arm64-only executables.
 
-The script also creates the unnotarized DMG, verifies the disk image, and writes its SHA-256 checksum. [The validation workflow](../.github/workflows/security.yml) runs this same complete gate on every pull request and every push to `main` using an Apple-silicon macOS 26 runner. The separate [release workflow](../.github/workflows/release.yml) runs only for version tags, requires the tag to match both bundle versions, reruns the gate, verifies the checksum, and publishes the DMG plus checksum to GitHub Releases. Remote CI and release status are authoritative only after the workflows have run on GitHub.
+The script also creates the unnotarized DMG, verifies the disk image, and writes its SHA-256 checksum. [The validation workflow](../.github/workflows/security.yml) runs this gate on pull requests and pushes to `main` using the [GitHub-hosted `macos-26` arm64 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). The separate [release workflow](../.github/workflows/release.yml) requires a version tag reachable from `main`, matching versions and build numbers, and version-specific release notes. It reruns the gate, verifies the checksum, and publishes the description, DMG and checksum. The checksum checks the downloaded bytes; it is not a Developer ID signature or notarization. See the [recorded 1.5.0 validation](SECURITY-AUDIT.md#release-validation--150) for what actually ran.
 
 ## Audit commands
 
-After a full Xcode Release build:
+From the repository root, use the installed Release app or change `app` to the path of a specific build:
 
 ```sh
-codesign -d --entitlements :- <app>
-codesign -d --entitlements :- <app>/Contents/PlugIns/LightQuickLookPreview.appex
-codesign -dv --verbose=4 <app>
-codesign -dv --verbose=4 <app>/Contents/PlugIns/LightQuickLookPreview.appex
-otool -L <app>/Contents/MacOS/LightQuickLook
-otool -L <app>/Contents/PlugIns/LightQuickLookPreview.appex/Contents/MacOS/LightQuickLookPreview
+app=/Applications/LightQuickLook.app
+preview="$app/Contents/PlugIns/LightQuickLookPreview.appex"
+codesign --verify --deep --strict "$app"
+codesign -d --entitlements :- "$app"
+codesign -d --entitlements :- "$preview"
+codesign -dv --verbose=4 "$app"
+codesign -dv --verbose=4 "$preview"
+otool -L "$app/Contents/MacOS/LightQuickLook"
+otool -L "$preview/Contents/MacOS/LightQuickLookPreview"
 rg -n 'URLSession|NWConnection|Process\(|NSTask|system\(|popen\(|WKWebView|JavaScript' LightQuickLook LightQuickLookPreview LightQuickLookCore
 ```
 
-The source scan finds no production networking, process execution, WebKit, or JavaScript API use. The final binary/signing inspection passed for an ad-hoc Hardened Runtime build. See [the security audit history](SECURITY-AUDIT.md) for the full checklist, findings, sanitizer results, and the Developer ID/notarization limitation.
+Use these commands to inspect a specific build. See [the security audit history](SECURITY-AUDIT.md) for the dated checklist, findings, sanitizer results, and release-validation evidence; earlier sanitizer results do not cover later changes.

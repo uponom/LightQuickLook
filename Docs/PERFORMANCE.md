@@ -1,5 +1,31 @@
 # Performance
 
+## Progressive startup and indexed scrolling (1.5.0)
+
+Same Apple Silicon Mac, macOS 27.2.1, and test fixtures in both versions. These are medians of three processes per version in a standalone AppKit window, with line numbers off. They are not timings from pressing Space in Finder. Each scroll statistic is first computed per run, then summarized across runs.
+
+| Fixture | Metric | 1.4.5 | 1.5.0 |
+| --- | --- | ---: | ---: |
+| Multiline JSON, 5,985,066 bytes | First display pass | 1,151 ms | 23 ms |
+| | Full scrollbar range available | 1,151 ms | 99 ms |
+| | Scroll interval p95 / maximum | 19.37 ms / 1,867 ms | 19.92 ms / 20 ms |
+| | Peak process RSS | 538 MiB | 112 MiB |
+| Minified JSON, 1,645,007 bytes | First display pass | 359 ms | 19 ms |
+| | Full scrollbar range available | 359 ms | 431 ms |
+| | Scroll interval p95 / maximum | 151.78 ms / 240 ms | 146.90 ms / 151 ms |
+| | Peak process RSS | 338 MiB | 423 MiB |
+| Small JSON, 41 bytes | First display pass | 15.4 ms | 14.6 ms |
+
+For the multiline file, indexed layout mainly removed long stalls; p95 did not materially change. The minified file did not qualify for indexed layout. Native wrapping still caused a delay after the first display (about 257 ms at the median, 86–262 ms across the three runs) and raised peak memory in this benchmark. A faster first display does not guarantee smooth scrolling or a faster full layout on a single giant line.
+
+The actual Finder smoke tests covered open-by-Space, long scrollbar jumps, colors, and line numbers with the 1.5.0 Dev build. Opening and scrolling the multiline fixture was also verified with the installed production build. Those were behavior checks, not timing measurements.
+
+## Reproduce the AppKit benchmark
+
+`bash Scripts/benchmark-preview.sh SOURCE_TREE BUILD_DIRECTORY FILE [FILE ...]` compiles the preview controller and view from the given source tree with Swift `-O` and runs them in a standalone AppKit window. Use the same Mac, OS, fixtures and window size for both versions. Use `BENCHMARK_RUN_ONLY=1` to reuse a benchmark build or `BENCHMARK_LINE_NUMBERS=1` to exercise the gutter on revisions that support it. The benchmark is not shipped in the app.
+
+The driver reports the preparation callback, first display pass, first text length and time until the whole scroll range is available. The indexed mode never puts the whole document in text storage during normal scrolling. `readiness_tick_max_ms` is the longest observed main-actor check or layout pass while waiting for expansion. After a jump to the middle, the driver feeds 120 steps at a nominal 60 Hz; frame intervals include main-actor delays. It does not measure physical display frames or Finder startup.
+
 ## Historical core benchmark
 
 - machine: Apple Silicon (`arm64`)
@@ -11,7 +37,7 @@
 - input: synthetic JSON containing ASCII, Cyrillic, umlauts, and emoji
 - command: `swift run -c release LightQuickLookBenchmark`
 
-These are lexer/attributed-string measurements, not complete Finder Space-bar latency. Real Quick Look YAML and JSON previews were also opened successfully from the final Release bundle.
+These measurements describe the original lexer and attributed-string benchmark, not the 1.5.0 preview or Finder startup. The Release build of that period was also smoke-tested on real YAML and JSON Quick Look previews.
 
 | Input bytes | Decode | Highlight/chunk | Attributed construction |
 |---:|---:|---:|---:|
@@ -20,23 +46,15 @@ These are lexer/attributed-string measurements, not complete Finder Space-bar la
 | 1 MiB | 0.627 ms | 15.829 ms | 27.338 ms |
 | 8 MiB | 3.046 ms | 83.416 ms | 216.747 ms |
 
-Peak RSS for the benchmark process at the 8 MiB case was 135.1 MiB. The benchmark intentionally retains all highlighted chunks to measure complete attribution; the extension processes and appends one chunk at a time, so its token-span lifetime is shorter.
+Peak RSS for the benchmark process at 8 MiB was 135.1 MiB. The benchmark retains all highlighted chunks to measure full attribution; the live extension now retains a bounded viewport window of token spans instead.
 
 The measured 256 KiB and 1 MiB lexer times are comfortably below the initial 100 ms goals, and the 8 MiB decode + lexical + attribution work totals about 303 ms. AppKit cold-start cost and Finder/Quick Look overhead are separate.
 
-At the time of this benchmark, interactive font scaling used `NSScrollView` magnification. The current preview updates the font in TextKit 2 storage without re-running the lexer.
+At the time of this benchmark, interactive font scaling used `NSScrollView` magnification. The current preview uses real font sizes in TextKit 2; see [Architecture](ARCHITECTURE.md) for the indexed and native paths.
 
 The preview text view is explicitly constructed with TextKit 2 (`NSTextLayoutManager`) on macOS 26 and later. Automated coverage verifies that loading attributed content does not fall back to TextKit 1.
 
-## AppKit preview and scroll benchmark
-
-`bash Scripts/benchmark-preview.sh SOURCE_TREE BUILD_DIRECTORY FILE [FILE ...]` compiles the actual preview controller and view from the given source tree with Swift `-O` and runs them in a standalone AppKit window. To use an existing build, set `BENCHMARK_RUN_ONLY=1`. Set `BENCHMARK_LINE_NUMBERS=1` to exercise the gutter on builds that support it. Nothing from the benchmark ships in the app.
-
-Use the same Mac, OS, fixture and window size for both trees. The driver reports preparation callback, first display pass, first text length and time until the whole scroll range is available. Indexed preview intentionally never puts the whole document in text storage during normal scrolling. `readiness_tick_max_ms` is the longest observed main-actor check or forced layout while waiting for the expanded preview. After a jump to the middle, the driver feeds 120 scroll steps with a 60 Hz cadence; the frame interval includes main-actor delays. This is a stress test, not a measurement of physical display frames, Finder startup, or mouse-to-photon latency. Verify the actual Finder scrollbar separately on the built extension.
-
-Useful fixtures are a roughly 6 MB JSON array with 95,000 short object lines and a roughly 1.65 MB minified JSON array on a single physical line. Each revision must load the same text and support vertical scrolling to make a comparison meaningful.
-
-### November 2026 comparison
+## Historical AppKit measurements through 1.4.4
 
 Apple Silicon, macOS 27.2.1, Swift 6.4.2. Multiline fixture: 5,985,066 bytes; line numbers off. Runtimes below are medians of three processes per version, and the frame tail is the median of each run's 95th percentile. “Before” means the local 1.4.3 source tree at the start of this change, not a public GitHub release.
 
@@ -50,20 +68,8 @@ The short-line test had occasional much longer stalls despite the p95 improvemen
 
 The 1,645,007-byte single-line fixture had a 223 ms median p95 in three runs before the final theme adjustment versus 474 ms in one pre-change run. One validation run with the final 1.4.4 code measured 174 ms. The historical revision returned its first 262,144 UTF-16 units at about 19 s, already beyond the harness's full-text cut-off; there is no comparable vertical-scroll result. With line numbers on, separate pre-theme 1.4.4 runs measured 79.54 ms for the multi-line fixture and 390.53 ms for the single-line fixture. In 1.4.4 the single-line file had no visible gutter labels away from its start, so the delta is consistent with extra live viewport/layout work, not label drawing alone. Version 1.4.5 shows a label for the visible continuation; the figures above predate that fix.
 
-The final installed app uses 648 KiB of allocated storage (`du -sk`), versus 620 KiB for the previously installed 1.4.2 bundle. No runtime dependencies were added. The installed extension was also exercised in Finder with repeated long thumb jumps, line numbers, live theme changes, and font scaling.
-
-### Progressive startup and indexed scrolling (1.5.0)
-
-On Apple Silicon with macOS 27.2.1 and the same 5,985,066-byte multiline JSON, the median first AppKit display fell from 1.15 s in 1.4.5 to 23 ms in 1.5.0; the full scrollbar range was ready at 99 ms. The median per-run maximum interval in the 120-step scroll stress test fell from 1.87 s to 20 ms. Peak process RSS fell from about 538 MiB to 112 MiB. Line numbers were off.
-
-On the 1,645,007-byte minified JSON, the native wrapping fallback showed the initial text in about 19 ms instead of 360 ms. Full layout still introduced an approximately 260 ms main-actor delay after early presentation. This fixture did not qualify for indexed layout; its post-load scrolling did not improve appreciably and peak RSS was higher than in the baseline. The startup improvement is not a solution to long-paragraph layout.
-
-### Next optimization targets
-
-- Measure Finder cold-start and first interactive scroll separately from the in-process AppKit benchmark.
-- Profile the remaining native layout stalls after a prefix expands into a single very large wrapped paragraph. Measure label layout and text layout separately with line numbers enabled. Do not disable suspicious-content protection or change the copied text just to improve the benchmark.
-- Profile idle CPU independently from scrolling. The Finder hotkey scope currently checks host-window state periodically; reduce that work only with a regression test for the actual Finder key paths.
+See [open performance work](../TODO.md) for the next optimization targets.
 
 ## Bundle size
 
-The final ad-hoc-signed `arm64` Release product is approximately 484 KiB; its embedded preview extension is approximately 376 KiB, and the compressed DMG is approximately 140 KiB. The project embeds no fonts, grammar databases, JavaScript, third-party frameworks, or image collections, and statically links its own small core.
+The locally installed 1.5.0 Release app occupies 732 KiB of allocated disk space (`du -sk`), including 648 KiB for its embedded preview extension. The separately built [GitHub release DMG](https://github.com/uponom/LightQuickLook/releases/tag/v1.5.0) is 463,204 bytes (about 452 KiB). Allocated space and compressed download size are different measurements. The project embeds no fonts, grammar databases, JavaScript, third-party frameworks, or image collections, and statically links its own small core.

@@ -1,8 +1,16 @@
 # Security audits
 
+This file preserves dated audit results. For current design and policy, see [Security and privacy](SECURITY.md). A passing release gate is not a new manual audit or a sanitizer run.
+
+## Release validation — 1.5.0
+
+The [2026-11-30 release workflow](https://github.com/uponom/LightQuickLook/actions/runs/46429553208) passed all **57 XCTest cases**, Release static analysis, the arm64 Release build, bundle signing and entitlement checks, DMG verification, and SHA-256 verification. The downloaded [1.5.0 release DMG](https://github.com/uponom/LightQuickLook/releases/tag/v1.5.0) was also checked against its published checksum and with `hdiutil verify`.
+
+The current suite includes tests for a Unicode scalar split at the initial read boundary, late encoding fallback, cancellation when changing files, and indexed scrolling with correct colors and line numbers. This release did not repeat the historical sanitizer audit. It remains ad hoc signed and unnotarized.
+
 ## Follow-up hardening — 2026-11-18
 
-This follow-up reviewed release signing, large-input resource use, keyboard-shortcut lifetime, and repeatability of the release security checks. It supplements rather than rewrites the original 2026-08-11 audit below.
+This historical follow-up reviewed release signing, large-input resource use, keyboard-shortcut lifetime, and repeatability of the release security checks. The token budget and hotkey behavior have since evolved as documented in [Security and privacy](SECURITY.md).
 
 ### Findings and remediation
 
@@ -33,13 +41,13 @@ The release script previously verified the overall code signature but did not re
 - Final entitlements: App Sandbox only for host and extension; `get-task-allow` absent.
 - Final architecture: arm64 for host and extension.
 - DMG verification and SHA-256 generation: pass.
-- GitHub Actions workflow definition: added; its remote result will be available after the changes are pushed.
+- At the time of the follow-up, the GitHub Actions workflow had been added locally. The current published verification is recorded above.
 
-No unresolved finding introduced by this follow-up remains. The intentional absence of Developer ID signing and notarization is still a distribution limitation, described below.
+No unresolved finding from this follow-up was recorded at that time. The intentional absence of Developer ID signing and notarization is still a distribution limitation.
 
 ## Original audit — 2026-08-11
 
-The following section is the historical audit snapshot from 2026-08-11. Counts, architectures, and artifact details in it describe the build tested on that date, not the current release-validation result above.
+The following section is the historical audit snapshot from 2026-08-11. Its Universal build, imported Markdown type, test counts and sanitizer results describe that build only. Current releases are arm64-only and do not register Markdown.
 
 ## Scope and threat model
 

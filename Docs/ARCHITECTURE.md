@@ -6,39 +6,40 @@ LightQuickLook consists of three production targets:
 2. `LightQuickLookPreview`, a view-based Quick Look Preview Extension implementing `QLPreviewingController`.
 3. `LightQuickLookCore`, a statically linked pure-Foundation library containing decoding, language detection, chunking, and lexical highlighting.
 
-The extension UI is native AppKit: a compact theme and font-size control bar sits above an `NSScrollView` containing a non-editable, selectable `NSTextView`. The text view is explicitly initialized with TextKit 2 (`NSTextLayoutManager`); the legacy frame initializer and TextKit 1 compatibility layout manager are not used. Buttons, scoped Carbon hotkeys, and Control-scroll events share one bounded 8–32 pt font-size state. Finder owns the Quick Look panel and may consume Command key equivalents before ordinary AppKit events reach the extension. The extension registers its shortcuts only for a local key window or a visible preview in Finder's foreground Quick Look panel. Font changes update the layout-affecting font attributes in `NSTextStorage` while retaining the compact syntax-token index, so syntax scanning is not repeated. The buttons use AppKit's native mouse-tracking loop and treat repeated clicks as separate font-size actions. Long pathological lines switch to soft wrapping and TextKit 2 suspicious-content layout protection. No HTML, WebKit, temporary rendered files, or subprocesses are involved.
+The extension UI is native AppKit: the `−`, `+`, Light, Dark, Auto, `#`, and `?` controls sit above an `NSScrollView` with one non-editable, selectable `NSTextView`. The text view is explicitly initialized with TextKit 2 (`NSTextLayoutManager`), not the TextKit 1 compatibility path. Buttons, scoped Carbon hotkeys, and Control-scroll share one 8–32 pt font-size state. Finder owns the Quick Look panel and can consume Command key equivalents preview extensions would otherwise handle. System hotkeys are scoped to the local key window or the active preview in Finder. Font changes update font attributes in the native layout; in indexed mode they also rebuild the small text window around the same source position. Long lines can soft-wrap, and TextKit's suspicious-content layout protection stays enabled in both modes. No HTML, WebKit, temporary rendered files, or subprocesses are involved.
 
-`CodePreviewView` selects the VS Code 2026 light or dark palette from the persisted automatic/light/dark preference. Token identity is retained in a compact range index, allowing an already open preview to be recolored when the system appearance or explicit theme changes without re-reading or re-highlighting the file. Unstyled text follows the AppKit appearance; changing themes only updates the already styled range and the truncation notice.
+`CodePreviewView` selects a built-in palette from the persisted Auto/Light/Dark preference. Token identity is retained for the styled viewport; a theme change recolors it and the truncation notice without re-reading or re-lexing the file. Unstyled text follows the effective appearance. `#` controls a separate gutter, not the source text. The `?` card displays bundle version metadata and copies the fixed repository URL on request.
 
 ## Preview pipeline
 
 ```text
 untrusted URL
-  → a single bounded read with BOM-aware decoding and binary guard
-  → first readable text installed on the main actor; Quick Look completion
-  → remainder decoded and eligible line index built off the main actor
-  → full scrollbar range installed; visible text laid out by TextKit 2
-  → cancellable lexer work for the visible range, independent of first paint
-  → retain lexer checkpoints, replace the previous window of token spans
-  → bounded TextKit 2 content-storage attribute transactions on the main actor
+  → a single bounded file open and BOM-aware decoding
+  → first readable text on the main actor; Quick Look completion once
+     ├─ read/decode the rest and build the eligible line index off the main actor
+     └─ lex and color the available viewport without delaying initial display
+  → expose the full scroll range and continue viewport highlighting
 ```
 
-The first 16 KiB can be presented without waiting for reading, indexing or highlighting the remainder. The loader continues on the same verified descriptor; complete decoding can supersede provisional UTF-8 when later bytes require the existing legacy fallback. A small scheduling gap lets the host present the prefix before expanded layout. For large files of short, printable ASCII lines, an indexed scroll surface owns the full height and the single native text view holds only a window around the visible source lines. This keeps distant jumps cheap. The source offset of that window maps syntax colors and gutter labels back to the full document. Find and Select All explicitly switch to the complete native document. Wrapped and complex text retains the original native representation, appended once when the prefix is compatible.
+Files larger than 16 KiB can show a decodable prefix while the loader continues reading from the same verified descriptor. Full decoding can supersede provisional UTF-8 if later bytes require Windows-1252. For a small file or an unavailable prefix, completion follows installation of the full decoded preview, still without waiting for syntax colors. A scheduling gap lets the host present the prefix before expanding it. Opening a different file or dismissing the preview cancels obsolete work.
+
+Eligible documents use a fixed-height indexed scroll surface and the single native text view lays out a small window around the visible source lines. Eligibility starts at 512 KiB of ASCII text and requires at least 512 logical lines, LF or CRLF line endings, and rows of at most 512 columns (tabs count as eight); printable ASCII, tabs and those line breaks are accepted. The window's source offset maps syntax colors and gutter labels back to the original document. Find and Select All switch to the full native document. Wrapped and complex text retains native layout; the controller appends the remainder once when the prefix is still compatible, or replaces the provisional text when it is not.
 
 A per-document lexer session records state at chunk boundaries; a first jump into unmapped text scans preceding chunks once without retaining their tokens. The renderer keeps a small guard band around the viewport and limits paint edits to nearby text. Storage edits notify the hosted text view of color changes; relying only on transient rendering attributes could leave stale plain glyphs on Finder's surface after a scrollbar jump. The optional gutter labels each visible logical line once, including a wrapped continuation whose start has scrolled off-screen. File handles are scoped to the bounded load only.
 
 ## Syntax model and extension points
 
-`SyntaxHighlighter` accepts source plus a small `LexerState` and returns UTF-16 `NSRange` token spans. Implementations exist for JSON/JSON Lines/Terraform state, YAML, TOML, INI, PowerShell, Bash, Terraform/HCL, and source-oriented Markdown. JSON Lines and Terraform state reuse the JSON scanner without introducing separate language modes. The TOML scanner preserves multiline-string state across processing batches; the INI scanner recognizes sections, assignments, typed scalar values, and comments. They are scanners, not parsers, and do not validate or evaluate input.
+`SyntaxHighlighter` accepts source plus a small `LexerState` and returns UTF-16 `NSRange` token spans. JSON Lines and Terraform state reuse the JSON scanner. Other registered formats use YAML, TOML, INI, PowerShell, Bash, or Terraform/HCL scanners. The core still contains a source-oriented Markdown scanner, but Finder's Markdown content types are intentionally not registered by the extension. Scanners do not validate or evaluate input.
 
-Adding a future language requires a new `SourceLanguage` case, extension mapping, lexer, factory branch, tests, and justified UTI declaration. UI and loading code remain unchanged. This is the intended path for adding formats such as additional shell dialects without introducing a grammar runtime.
+Adding a format requires extension mapping, automated tests, a sample, and a justified Quick Look UTI declaration; reuse an existing lexer when the syntax matches. Otherwise add a `SourceLanguage` case and lexer/factory branch. See [UTI research](UTI-Research.md) for the difference between Finder dispatch and language detection.
 
 ## Limits
 
 - initial highlight batch: 32 Ki UTF-16 code units;
-- viewport lexer chunks: up to 32 Ki UTF-16 code units each, at most eight per request;
+- viewport lexer windows: at most eight chunks of about 32 Ki UTF-16 code units each; an initial jump may scan earlier chunks to recover lexer state;
+- retained highlighting: at most 250,000 token spans per viewport window;
 - first read: 16 KiB, subsequent read unit: 256 KiB;
 - maximum bytes previewed: 8 MiB;
 - files larger than the limit receive a neutral truncation notice.
 
-Text is preserved exactly within the byte limit. Registered formats are not reformatted or executed.
+Source is decoded without reformatting or execution. The byte cap applies before decoding, and the truncation notice is display text, not part of the original source file.

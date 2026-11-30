@@ -1,14 +1,21 @@
-# UTI research (macOS 26)
+# Quick Look content types
+
+The registration below describes LightQuickLook 1.5.0. The observed results are a historical research snapshot, not a list of types guaranteed on every Mac.
 
 ## Environment and method
 
 Research was run on Apple Silicon, macOS 26.6.1 (25G76), using non-empty files in `Samples/` and:
 
 ```sh
-mdls -name kMDItemContentType -name kMDItemContentTypeTree <absolute-file-path>
+mdls -name kMDItemContentType -name kMDItemContentTypeTree "$PWD/Samples/sample.yaml"
 ```
 
-Results reflect this machine's current Launch Services database and installed applications. Dynamic `dyn.*` values are machine-derived and must never be shipped in `QLSupportedContentTypes`.
+Run the example from the repository root. If `mdls` cannot find a file that is
+present or returns `(null)`, Spotlight metadata may not be available for that
+location yet. Repeat with a fresh copy in an indexed folder and test Finder
+dispatch directly rather than treating missing metadata as a registration failure.
+
+Results reflected that machine's Launch Services database and installed applications at the time. Dynamic `dyn.*` values are machine-derived and must not be shipped in `QLSupportedContentTypes`.
 
 ## Observed results
 
@@ -29,13 +36,11 @@ Results reflect this machine's current Launch Services database and installed ap
 | `.tfvars` | `dyn.ah62d4rv4ge81k3x0qf3hg` | dynamic and unsuitable for registration |
 | `.hcl` | `dyn.ah62d4rv4ge80u25q` | dynamic and unsuitable for registration |
 
-`UTType.markdown` is intentionally not referenced: it is a macOS 27 API, while this project targets macOS 26.
-
 ## Registration decision
 
 The host does not import or claim Markdown. `.md` and `.markdown` are intentionally left to dedicated extensions such as Markdown Preview.
 
-The host exports the application-owned narrow types:
+The [host Info.plist](../LightQuickLook/Info.plist) exports the application-owned narrow types:
 
 - `io.github.uponom.lightquicklook.powershell-source` → `.ps1`, `.psm1`, `.psd1`, conforms to `public.source-code`;
 - `io.github.uponom.lightquicklook.hcl-source` → `.tf`, `.tfvars`, `.hcl`, conforms to `public.source-code`;
@@ -44,7 +49,7 @@ The host exports the application-owned narrow types:
 
 TOML and INI need no application-owned declaration: Uniform Type Identifiers resolves them to the stable declared types `public.toml` and `com.microsoft.ini` on macOS 26.
 
-The preview extension registers exactly:
+The [preview Info.plist](../LightQuickLookPreview/Info.plist) registers exactly:
 
 ```text
 public.yaml
@@ -72,11 +77,20 @@ This is broader than Bash. Empirical checks show these types also conform to `pu
 - `.php` → `public.php-script`;
 - `.zsh` → `public.zsh-script`.
 
-Consequently LightQuickLook may be offered as a handler for those scripts. The extension does not claim their syntax: extension-first language detection falls back to safe plain monospaced text. This compromise must be rechecked after installation because Quick Look handler precedence can also depend on other installed applications.
+Consequently LightQuickLook may be offered as a handler for those scripts. Finder dispatch and lexer selection are separate: an unrecognized suffix falls back to plain text unless the prefix matches the Bash shebang heuristic. The application does not advertise these suffixes as supported formats and never executes source. Recheck dispatch after installation because competing preview providers can affect precedence.
 
-## Post-build verification
+## Verification on a Mac
 
-The final Release bundle was registered from `build/Release`. PlugInKit reported `io.github.uponom.LightQuickLook.Preview` at the expected embedded path and the extension was enabled. Fresh files resolved as follows:
+Run the [diagnostic script](../Scripts/diagnose-quicklook.sh) from the repository root against the installed app, not a copy on a mounted DMG:
+
+```sh
+Scripts/diagnose-quicklook.sh /Applications/LightQuickLook.app
+pluginkit -m -A -D -v -i io.github.uponom.LightQuickLook.Preview
+```
+
+Confirm that the elected extension path is inside `/Applications/LightQuickLook.app`, then open a supported [sample](../Samples/README.md) with Space in Finder. For an isolated Dev provider, use the [switch scripts](../README.md#switch-between-production-and-development-previews) and check `io.github.uponom.LightQuickLook.Dev.Preview` instead.
+
+During earlier registration checks, fresh files resolved as follows:
 
 - `.yaml` → `public.yaml`;
 - `.json` → `public.json`;
@@ -88,4 +102,4 @@ The final Release bundle was registered from `build/Release`. PlugInKit reported
 - `.ps1` → `io.github.uponom.lightquicklook.powershell-source`;
 - `.tf` → `io.github.uponom.lightquicklook.hcl-source`.
 
-Real view-based Quick Look windows were opened for YAML and JSON and displayed the expected source and highlighting. Existing files can retain cached `dyn.*` Spotlight metadata until reindexed; fresh-file checks avoid mistaking that cache for current Launch Services registration.
+Earlier Finder checks verified YAML and JSON previews. For the 1.5.0 release, large multiline and minified JSON were checked in a temporary Dev provider, and opening and scrolling a large multiline JSON was checked again with the installed production provider. Existing files can retain cached `dyn.*` Spotlight metadata; use a fresh sample to distinguish cached metadata from registration and test actual Finder dispatch separately.
