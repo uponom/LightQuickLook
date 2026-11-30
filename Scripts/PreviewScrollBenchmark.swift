@@ -23,6 +23,10 @@ struct PreviewScrollBenchmark {
         return view.subviews.lazy.compactMap { lineNumbersButton(in: $0) }.first
     }
 
+    private static func textView(in view: NSView) -> NSTextView? {
+        (view as? NSTextView) ?? view.subviews.lazy.compactMap { textView(in: $0) }.first
+    }
+
     static func main() async throws {
         let input = URL(fileURLWithPath: CommandLine.arguments[1])
         let expectedLength = try String(contentsOf: input, encoding: .utf8).utf16.count
@@ -35,7 +39,7 @@ struct PreviewScrollBenchmark {
         window.contentView = view
         window.orderFront(nil)
         defer { window.orderOut(nil); window.contentView = nil }
-        guard let scroll = scrollView(in: view), let text = scroll.documentView as? NSTextView else {
+        guard let scroll = scrollView(in: view), let text = textView(in: scroll) else {
             fatalError("Expected a native text view")
         }
         let start = ContinuousClock.now
@@ -48,13 +52,22 @@ struct PreviewScrollBenchmark {
         window.layoutIfNeeded()
         window.displayIfNeeded()
         let firstDisplay = ms(since: start)
-        while text.textStorage?.length != expectedLength, ms(since: start) < 15_000 {
+        let firstLength = text.textStorage?.length ?? 0
+        func isAvailable() -> Bool { scroll.documentView !== text || text.textStorage?.length == expectedLength }
+        var maxReadinessTick = 0.0
+        while !isAvailable(), ms(since: start) < 15_000 {
+            let tick = ContinuousClock.now
             try await Task.sleep(for: .milliseconds(5))
+            maxReadinessTick = max(maxReadinessTick, ms(since: tick))
         }
-        guard text.textStorage?.length == expectedLength else {
+        guard isAvailable() else {
             print("file=\(input.lastPathComponent) ready_ms=\(ready) no_comparison=full_text_unavailable actual_utf16=\(text.textStorage?.length ?? 0) expected_utf16=\(expectedLength)")
             return
         }
+        let expandedLayout = ContinuousClock.now
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        maxReadinessTick = max(maxReadinessTick, ms(since: expandedLayout))
         let fullText = ms(since: start)
         let lineNumbers = ProcessInfo.processInfo.environment["BENCHMARK_LINE_NUMBERS"] == "1"
         if lineNumbers {
@@ -68,8 +81,9 @@ struct PreviewScrollBenchmark {
         try await Task.sleep(for: .milliseconds(250))
 
         let clip = scroll.contentView
-        guard text.frame.height > clip.bounds.height * 2 else {
-            print("file=\(input.lastPathComponent) ready_ms=\(ready) no_comparison=vertical_scroll_unavailable")
+        let documentHeight = scroll.documentView?.frame.height ?? 0
+        guard documentHeight > clip.bounds.height * 2 else {
+            print("file=\(input.lastPathComponent) ready_ms=\(ready) display_pass_ms=\(firstDisplay) first_utf16=\(firstLength) no_comparison=vertical_scroll_unavailable")
             return
         }
         func jump(_ target: CGFloat) {
@@ -78,7 +92,7 @@ struct PreviewScrollBenchmark {
         }
         // Measure a long jump at rest, then feed a 60 Hz sequence of page-sized
         // steps. Overshoot is wall time on the main actor, including queued UI work.
-        jump(max(0, text.frame.height - clip.bounds.height) / 2)
+        jump(max(0, documentHeight - clip.bounds.height) / 2)
         try await Task.sleep(for: .milliseconds(300))
         var frames: [Double] = []
         var sync: [Double] = []
@@ -87,6 +101,7 @@ struct PreviewScrollBenchmark {
             let frame = ContinuousClock.now
             let beforeY = clip.bounds.minY
             jump(beforeY + (index < 60 ? 1 : -1) * clip.bounds.height * 0.75)
+            window.layoutIfNeeded()
             window.displayIfNeeded()
             displacements.append(abs(clip.bounds.minY - beforeY))
             let synchronous = ms(since: frame)
@@ -101,7 +116,7 @@ struct PreviewScrollBenchmark {
         var usage = rusage()
         getrusage(RUSAGE_SELF, &usage)
         func f(_ value: Double) -> String { String(format: "%.2f", value) }
-        print("file=\(input.lastPathComponent) lines=\(lineNumbers) ready_ms=\(f(ready)) display_pass_ms=\(f(firstDisplay)) full_text_ms=\(f(fullText)) " +
+        print("file=\(input.lastPathComponent) lines=\(lineNumbers) indexed=\(scroll.documentView !== text) first_utf16=\(firstLength) ready_ms=\(f(ready)) display_pass_ms=\(f(firstDisplay)) full_text_ms=\(f(fullText)) readiness_tick_max_ms=\(f(maxReadinessTick)) " +
               "scroll_sync_p95_ms=\(f(percentile(sync, 0.95))) frame_p95_ms=\(f(percentile(frames, 0.95))) " +
               "frames_over_25ms=\(frames.filter { $0 > 25 }.count)/\(frames.count) max_frame_ms=\(f(frames.max()!)) " +
               "median_dy_pt=\(f(percentile(displacements, 0.5))) peak_rss_mib=\(f(Double(usage.ru_maxrss) / 1_048_576))")

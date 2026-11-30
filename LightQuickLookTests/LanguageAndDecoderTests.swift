@@ -1118,6 +1118,164 @@ final class LanguageAndDecoderTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testProgressiveIndexedPreviewScrollsAndHighlightsWithoutMaterializingDocument() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = (1...24_000).map { "{\"row\":\($0),\"enabled\":true,\"name\":\"test row\"}\n" }.joined()
+        try Data(source.utf8).write(to: url)
+        let preview = PreviewViewController()
+        let view = try XCTUnwrap(preview.view as? CodePreviewView)
+        view.setThemePreference(.light, persist: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 480),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first)
+        var callbacks = 0
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            preview.preparePreviewOfFile(at: url) { error in
+                callbacks += 1
+                guard callbacks == 1 else { XCTFail("Quick Look completion sent twice"); return }
+                XCTAssertEqual(text.string.utf8.count, PreviewPolicy.firstScreenBytes)
+                XCTAssertEqual(view.highlightedTokenCount, 0, "First text must not wait for the lexer")
+                window.layoutIfNeeded()
+                window.displayIfNeeded()
+                let clip = scroll.contentView
+                clip.scroll(to: NSPoint(x: 0, y: 80))
+                scroll.reflectScrolledClipView(clip)
+                XCTAssertGreaterThan(clip.bounds.minY, 0, "The prefix must already be scrollable")
+                if let error { done.resume(throwing: error) } else { done.resume() }
+            }
+        }
+        for _ in 0..<160 where scroll.documentView === text {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let surface = try XCTUnwrap(scroll.documentView)
+        XCTAssertFalse(surface === text)
+        XCTAssertGreaterThan(surface.frame.height, 240_000)
+        let clip = scroll.contentView
+        XCTAssertEqual(clip.bounds.minY, 80, accuracy: 2, "Installing the index must keep the initial scroll position")
+        let lines = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "lineNumbers" })
+        lines.performClick(nil)
+        let expectedColor = VSCode2026Theme.light.color(for: .property).hex
+        let desired = 17_000
+        let rowHeight = (surface.frame.height - 2 * text.textContainerInset.height) / 24_001
+        let scroller = try XCTUnwrap(scroll.verticalScroller)
+        for row in [4_000, desired] {
+            let y = CGFloat(row - 1) * rowHeight
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+            scroll.reflectScrolledClipView(clip)
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            XCTAssertEqual(scroller.doubleValue, y / (surface.frame.height - clip.bounds.height), accuracy: 0.01)
+        }
+        let visibleKey = try XCTUnwrap(text.string.range(of: "\"row\":\(desired),"))
+        let range = NSRange(visibleKey, in: text.string)
+        for _ in 0..<200 where !view.visibleLineNumbers.contains(desired)
+            || nsColorHex(view.foregroundColor(atUTF16Offset: range.location + 1)) != expectedColor {
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(view.visibleLineNumbers.contains(desired), "The gutter should show global source line numbers")
+        XCTAssertEqual(nsColorHex(view.foregroundColor(atUTF16Offset: range.location + 1)), expectedColor)
+        XCTAssertLessThan(text.string.utf16.count, 12_000, "TextKit should still lay out only a small window")
+        XCTAssertNotNil(text.textLayoutManager)
+        view.adjustFontSize(by: 1)
+        window.layoutIfNeeded()
+        XCTAssertTrue(text.string.contains("\"row\":\(desired),"), "Zoom must keep the source position")
+        text.selectAll(nil)
+        XCTAssertTrue(scroll.documentView === text, "Native whole-document commands must see the entire file")
+        XCTAssertEqual(text.selectedRange().length, source.utf16.count)
+        XCTAssertEqual(text.string, source)
+        XCTAssertEqual(callbacks, 1)
+    }
+
+    @MainActor
+    func testWrappedPreviewCompletesWithoutReopeningAndStaleLoadDoesNotReplaceNextFile() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let largeURL = dir.appendingPathComponent("large.json")
+        let smallURL = dir.appendingPathComponent("small.json")
+        let source = "[" + String(repeating: "12345,", count: 20_000) + "false]"
+        let small = #"{"new":true}"#
+        try Data(source.utf8).write(to: largeURL)
+        try Data(small.utf8).write(to: smallURL)
+        let preview = PreviewViewController()
+        let view = try XCTUnwrap(preview.view as? CodePreviewView)
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first)
+        var largeCallbacks = 0
+        func beginLarge() async throws {
+            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                var sent = false
+                preview.preparePreviewOfFile(at: largeURL) { error in
+                    largeCallbacks += 1
+                    guard !sent else { XCTFail("Duplicate completion"); return }
+                    sent = true
+                    XCTAssertEqual(text.string.utf8.count, PreviewPolicy.firstScreenBytes)
+                    XCTAssertTrue(view.isSoftWrappingEnabled)
+                    text.setSelectedRange(NSRange(location: 1, length: 5))
+                    if let error { done.resume(throwing: error) } else { done.resume() }
+                }
+            }
+        }
+        try await beginLarge()
+        for _ in 0..<160 where text.string != source { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(text.string, source)
+        XCTAssertEqual(text.selectedRange(), NSRange(location: 1, length: 5))
+        try await beginLarge()
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            preview.preparePreviewOfFile(at: smallURL) { error in
+                if let error { done.resume(throwing: error) } else { done.resume() }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(text.string, small)
+        XCTAssertEqual(largeCallbacks, 2)
+    }
+
+    func testPrefixBoundariesAndEncodingFallback() throws {
+        let prefixCount = PreviewPolicy.firstScreenBytes
+        let ascii = String(repeating: "a", count: prefixCount - 1)
+        let full = ascii + "😀 end"
+        XCTAssertEqual(TextDecoder.decodePrefix(Data(full.utf8.prefix(prefixCount))), ascii)
+        XCTAssertNil(TextDecoder.decodePrefix(Data([0x00, 0x01, 0x02])))
+        XCTAssertNil(TextDecoder.decodePrefix(Data([0x61, 0xE9, 0x62])))
+        let exact = "😀 text"
+        for (bom, encoding) in [(Data([0xFF, 0xFE]), String.Encoding.utf16LittleEndian),
+                                (Data([0xFE, 0xFF]), String.Encoding.utf16BigEndian)] {
+            let bytes = bom + ("a" + exact).data(using: encoding)!
+            XCTAssertEqual(TextDecoder.decodePrefix(Data(bytes.prefix(7))), "a")
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(full.utf8).write(to: url)
+        var snapshots: [String] = []
+        let document = try PreviewFileLoader.load(url: url) { snapshots.append($0.text) }
+        XCTAssertEqual(snapshots, [ascii])
+        XCTAssertEqual(document.text, full)
+        try (Data(("é" + ascii).utf8) + Data([0xE9])).write(to: url)
+        snapshots.removeAll()
+        let fallback = try PreviewFileLoader.load(url: url) { snapshots.append($0.text) }
+        XCTAssertEqual(fallback.encoding, .windows1252)
+        XCTAssertFalse(fallback.text.hasPrefix(try XCTUnwrap(snapshots.first)))
+    }
+
+    func testIndexedLayoutEligibilityAndInverseLineOffsets() throws {
+        let source = "a\r\n😀\nb\r"
+        let index = try LogicalLineIndex(text: source)
+        XCTAssertEqual((1...5).map(index.offset(ofLine:)), [0, 3, 6, 8, 8])
+        let manyLines = String(repeating: "name = \"example short ascii row\"\r\n", count: 19_000)
+        XCTAssertEqual(try LogicalLineIndex.forIndexedPreview(text: manyLines)?.count, 19_001)
+        XCTAssertNil(try LogicalLineIndex.forIndexedPreview(text: "é\n" + manyLines))
+        XCTAssertNil(try LogicalLineIndex.forIndexedPreview(text: String(repeating: "a", count: 600_000)))
+        XCTAssertNil(try LogicalLineIndex.forIndexedPreview(text: "short\n"))
+    }
+
     func testDecoderHandlesUnicodeAndBOMs() throws {
         let source = "Русский äöü 😀"
         XCTAssertEqual(try TextDecoder.decode(Data(source.utf8)).text, source)

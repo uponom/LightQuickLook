@@ -77,6 +77,8 @@ Font size can be changed for the current preview with the `−` and `+` controls
 
 Click **#** to show or hide line numbers. They are off by default, count logical source lines rather than visual wraps, and are not included in copied text. If a long line starts above the viewport, its number appears once next to its visible continuation. The gray numbers and vertical divider appear only when enabled; otherwise the text uses the full preview width. Syntax highlighting follows the visible area as you scroll, within the part of the file loaded for preview.
 
+Large files can show a readable first screen before syntax highlighting and the rest of the file are ready. Once the full source has been read, the scrollbar can jump directly across eligible large files with short ASCII lines without laying out every intervening line. Wrapped or more complex text uses native text layout. Whole-document actions such as Find and Select All still operate on the full loaded preview.
+
 Hover over `?` in the preview toolbar to see the running extension's version, author, and GitHub URL. Click the URL to copy it to the clipboard, or move away to dismiss the card. The main LightQuickLook app can also open the repository in your browser.
 
 See [Architecture](Docs/ARCHITECTURE.md), [Theming](Docs/THEMING.md), [UTI research](Docs/UTI-Research.md), [Security](Docs/SECURITY.md), the [2026-08-11 security audit](Docs/SECURITY-AUDIT.md), and [Performance](Docs/PERFORMANCE.md).

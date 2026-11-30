@@ -17,6 +17,29 @@ public struct DecodedText: Equatable, Sendable {
 }
 
 public enum TextDecoder {
+    // A partial read may end inside one scalar. Never consult the legacy
+    // encoding fallback for a partial UTF-8 buffer; the complete read decides.
+    static func decodePrefix(_ data: Data) -> String? {
+        for removed in 0...min(3, data.count) {
+            let candidate = data.dropLast(removed)
+            guard let decoded = try? decode(candidate), decoded.encoding != .windows1252 else { continue }
+            if decoded.encoding == .utf8, removed != 0 {
+                let tail = data.suffix(removed)
+                guard let lead = tail.first else { continue }
+                let width: Int
+                switch lead {
+                case 0xC2...0xDF: width = 2
+                case 0xE0...0xEF: width = 3
+                case 0xF0...0xF4: width = 4
+                default: continue
+                }
+                guard removed < width, tail.dropFirst().allSatisfy({ (0x80...0xBF).contains($0) }) else { continue }
+            }
+            return decoded.text
+        }
+        return nil
+    }
+
     public static func decode(_ data: Data) throws -> DecodedText {
         if data.starts(with: [0xEF, 0xBB, 0xBF]) {
             guard let text = String(data: data.dropFirst(3), encoding: .utf8) else { throw TextDecodeError.unsupportedEncoding }
@@ -49,6 +72,8 @@ public enum TextDecoder {
 }
 
 public enum PreviewPolicy {
+    public static let firstScreenBytes = 16 * 1_024
+    public static let indexedPreviewMinimumUTF16Length = 512 * 1_024
     public static let initialHighlightUTF16Length = 32 * 1_024
     public static let highlightChunkUTF16Length = 128 * 1_024
     // Keep adversarial token-dense input from retaining an unbounded number of
@@ -88,8 +113,14 @@ public struct PreviewDocument: Sendable {
     public let requiresSoftWrap: Bool
 }
 
+public struct PreviewFilePrefix: Sendable {
+    public let text: String
+    public let language: SourceLanguage
+    public let requiresSoftWrap: Bool
+}
+
 public enum PreviewFileLoader {
-    public static func load(url: URL) throws -> PreviewDocument {
+    public static func load(url: URL, onPrefix: ((PreviewFilePrefix) -> Void)? = nil) throws -> PreviewDocument {
         guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
         let descriptor: Int32 = url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }
@@ -117,11 +148,26 @@ public enum PreviewFileLoader {
         let limit = min(size, UInt64(PreviewPolicy.maximumPreviewBytes))
         var data = Data()
         data.reserveCapacity(Int(limit))
+        var prefixPending = onPrefix != nil && limit > PreviewPolicy.firstScreenBytes
         while data.count < Int(limit) {
-            if withUnsafeCurrentTask(body: { $0?.isCancelled ?? false }) { throw CancellationError() }
-            let count = min(PreviewPolicy.processingChunkBytes, Int(limit) - data.count)
+            try Task.checkCancellation()
+            let count = prefixPending
+                ? PreviewPolicy.firstScreenBytes - data.count
+                : min(PreviewPolicy.processingChunkBytes, Int(limit) - data.count)
             guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { break }
             data.append(chunk)
+            if prefixPending, data.count == PreviewPolicy.firstScreenBytes {
+                prefixPending = false
+                if let text = TextDecoder.decodePrefix(data), !text.isEmpty {
+                    onPrefix?(PreviewFilePrefix(
+                        text: text,
+                        language: LanguageDetector.detect(url: url, prefix: text),
+                        requiresSoftWrap: TextLayoutPolicy.requiresSoftWrap(
+                            text, threshold: PreviewPolicy.longLineWrapUTF16Length - 2
+                        )
+                    ))
+                }
+            }
         }
         let decoded = try TextDecoder.decode(data)
         return PreviewDocument(

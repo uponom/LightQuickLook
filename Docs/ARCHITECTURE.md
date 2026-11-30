@@ -14,18 +14,18 @@ The extension UI is native AppKit: a compact theme and font-size control bar sit
 
 ```text
 untrusted URL
-  → bounded read (maximum 8 MiB)
-  → BOM-aware decoding and binary guard
-  → extension-first language detection
-  → stateful lexer for the first UTF-16-safe 32 KiB batch off the main actor
-  → full plain text plus the first token batch installed on the main actor
-  → Quick Look completion handler
-  → cancellable lexer work for the visible range and nearby chunks
+  → a single bounded read with BOM-aware decoding and binary guard
+  → first readable text installed on the main actor; Quick Look completion
+  → remainder decoded and eligible line index built off the main actor
+  → full scrollbar range installed; visible text laid out by TextKit 2
+  → cancellable lexer work for the visible range, independent of first paint
   → retain lexer checkpoints, replace the previous window of token spans
   → bounded TextKit 2 content-storage attribute transactions on the main actor
 ```
 
-The first highlight batch completes preparation before Quick Look presents the preview. A per-document lexer session records state at chunk boundaries; a first jump into unmapped text scans preceding chunks once without retaining their tokens. The token window is wider than the region actually styled in text storage. The renderer keeps a small guard band around the viewport, changes only the entering and leaving ranges when that band moves, and never replaces the original characters. Disjoint ranges use separate TextKit 2 editing transactions to avoid invalidating the intervening text. Storage edits notify the hosted text view of color changes; relying only on transient rendering attributes could leave stale plain glyphs on Finder's surface after a scrollbar jump. The optional gutter labels each visible logical line once, including a wrapped continuation whose start has scrolled off-screen. It shares the binary search for visible wraps with highlighting and uses a line index built on demand. File handles are scoped to the bounded load only.
+The first 16 KiB can be presented without waiting for reading, indexing or highlighting the remainder. The loader continues on the same verified descriptor; complete decoding can supersede provisional UTF-8 when later bytes require the existing legacy fallback. A small scheduling gap lets the host present the prefix before expanded layout. For large files of short, printable ASCII lines, an indexed scroll surface owns the full height and the single native text view holds only a window around the visible source lines. This keeps distant jumps cheap. The source offset of that window maps syntax colors and gutter labels back to the full document. Find and Select All explicitly switch to the complete native document. Wrapped and complex text retains the original native representation, appended once when the prefix is compatible.
+
+A per-document lexer session records state at chunk boundaries; a first jump into unmapped text scans preceding chunks once without retaining their tokens. The renderer keeps a small guard band around the viewport and limits paint edits to nearby text. Storage edits notify the hosted text view of color changes; relying only on transient rendering attributes could leave stale plain glyphs on Finder's surface after a scrollbar jump. The optional gutter labels each visible logical line once, including a wrapped continuation whose start has scrolled off-screen. File handles are scoped to the bounded load only.
 
 ## Syntax model and extension points
 
@@ -37,7 +37,7 @@ Adding a future language requires a new `SourceLanguage` case, extension mapping
 
 - initial highlight batch: 32 Ki UTF-16 code units;
 - viewport lexer chunks: up to 32 Ki UTF-16 code units each, at most eight per request;
-- bounded file-reading unit: 256 KiB;
+- first read: 16 KiB, subsequent read unit: 256 KiB;
 - maximum bytes previewed: 8 MiB;
 - files larger than the limit receive a neutral truncation notice.
 

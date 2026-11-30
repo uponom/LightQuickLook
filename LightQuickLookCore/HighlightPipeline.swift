@@ -260,6 +260,42 @@ public struct LogicalLineIndex: Sendable {
         let mask = UInt64.max >> (63 - end % 64)
         return 1 + preceding + (lineStarts[wordIndex] & mask).nonzeroBitCount
     }
+
+    public func offset(ofLine number: Int) -> Int {
+        guard number > 1 else { return 0 }
+        guard number <= count else { return length }
+        var low = 0
+        var high = length
+        while low < high {
+            let middle = (low + high) / 2
+            if lineNumber(at: middle) < number { low = middle + 1 } else { high = middle }
+        }
+        return low
+    }
+
+    // Use fixed-height indexed layout only for source that fits its geometry:
+    // printable ASCII with ordinary line breaks and bounded individual rows.
+    public static func forIndexedPreview(text: String) throws -> LogicalLineIndex? {
+        guard text.utf8.count >= PreviewPolicy.indexedPreviewMinimumUTF16Length else { return nil }
+        var length = 0
+        var lines = 1
+        var previousCR = false
+        for (offset, byte) in text.utf8.enumerated() {
+            if offset.isMultiple(of: 8_192) { try Task.checkCancellation() }
+            if previousCR, byte != 10 { return nil }
+            previousCR = byte == 13
+            switch byte {
+            case 10: length = 0; lines += 1
+            case 13: break
+            case 9, 32...126:
+                length += byte == 9 ? 8 : 1
+                if length > 512 { return nil }
+            default: return nil
+            }
+        }
+        guard !previousCR, lines >= 512 else { return nil }
+        return try LogicalLineIndex(text: text)
+    }
 }
 
 public enum TextChunker {

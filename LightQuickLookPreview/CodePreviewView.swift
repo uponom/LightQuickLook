@@ -129,11 +129,27 @@ private final class FontZoomScrollView: NSScrollView {
 @MainActor
 private final class FontZoomTextView: NSTextView {
     var keyEquivalentHandler: ((NSEvent) -> Bool)?
+    var needsWholeDocument: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if keyEquivalentHandler?(event) == true { return true }
         return super.performKeyEquivalent(with: event)
     }
+
+    override func selectAll(_ sender: Any?) {
+        needsWholeDocument?()
+        super.selectAll(sender)
+    }
+
+    override func performTextFinderAction(_ sender: Any?) {
+        needsWholeDocument?()
+        super.performTextFinderAction(sender)
+    }
+}
+
+@MainActor
+private final class IndexedPreviewSurface: NSView {
+    override var isFlipped: Bool { true }
 }
 
 @MainActor
@@ -189,6 +205,17 @@ final class CodePreviewView: NSView {
     // Construct the text system explicitly with NSTextLayoutManager. Using the
     // frame initializer would silently create the TextKit 1 compatibility stack.
     private let textView = FontZoomTextView(usingTextLayoutManager: true)
+    private struct IndexedDocument {
+        let source: String
+        let display: NSString
+        let index: LogicalLineIndex
+        let notice: HighlightedRangeBatch?
+    }
+    private let indexedSurface = IndexedPreviewSurface()
+    private var indexedDocument: IndexedDocument?
+    private var indexedRows: Range<Int> = 1..<1
+    private var windowOffset = 0
+    private var updatingIndexedSurface = false
     private let decreaseFontButton = NSButton(title: "−", target: nil, action: nil)
     private let increaseFontButton = NSButton(title: "+", target: nil, action: nil)
     private let automaticThemeButton = NSButton(title: "Auto", target: nil, action: nil)
@@ -416,6 +443,7 @@ final class CodePreviewView: NSView {
 
         textView.isEditable = false
         textView.isSelectable = true
+        textView.needsWholeDocument = { [weak self] in self?.materializeIndexedDocument() }
         textView.isRichText = false
         textView.allowsUndo = false
         textView.usesFindBar = true
@@ -742,6 +770,7 @@ final class CodePreviewView: NSView {
     func reset(message: String = "Loading preview…") {
         dismissAboutCard()
         displayPlainText(message, requiresSoftWrap: false, numberedSource: "")
+        scrollView.contentView.scroll(to: .zero)
     }
 
     func replace(with first: HighlightedChunk) {
@@ -775,6 +804,7 @@ final class CodePreviewView: NSView {
     }
 
     func displayPlainText(_ text: String, requiresSoftWrap: Bool, numberedSource: String? = nil) {
+        removeIndexedSurface()
         suspendViewportFeatures()
         viewportFeaturesSuspended = false
         viewportSession = nil
@@ -785,15 +815,9 @@ final class CodePreviewView: NSView {
         noticeHighlight = nil
         lineIndex = nil
         lineGutter.rows = []
-        let source = numberedSource ?? text
-        lineNumberSource = source
-        sourceLength = source.utf16.count
+        configureNumberedSource(numberedSource ?? text)
         // Size once per document so the async index does not trigger a second
         // layout pass or move the divider when its results arrive.
-        let digits = max(3, String(sourceLength + 1).count)
-        let width = (String(repeating: "0", count: digits) as NSString).size(withAttributes: [.font: gutterFont]).width
-        expandedGutterWidth = ceil(width) + 12
-        updateGutterVisibility()
         tokenIndex.reset()
         isHighlightingLimited = false
         configureSoftWrapping(requiresSoftWrap)
@@ -805,12 +829,186 @@ final class CodePreviewView: NSView {
         prepareLineIndexIfNeeded()
     }
 
+    private func configureNumberedSource(_ source: String) {
+        lineNumberSource = source
+        sourceLength = source.utf16.count
+        let digits = max(3, String(sourceLength + 1).count)
+        let width = (String(repeating: "0", count: digits) as NSString).size(withAttributes: [.font: gutterFont]).width
+        expandedGutterWidth = ceil(width) + 12
+        updateGutterVisibility()
+    }
+
+    func finishLoadingText(_ text: String, source: String, wraps: Bool, index: LogicalLineIndex?,
+                           notice: HighlightedRangeBatch?, preservingPrefix: Bool) {
+        let priorText = preservingPrefix ? textView.string : ""
+        let compatible = preservingPrefix && text.utf16.starts(with: priorText.utf16)
+        let origin = compatible ? scrollView.contentView.bounds.origin : .zero
+        let selection = compatible ? textView.selectedRange() : NSRange(location: 0, length: 0)
+        if let index {
+            suspendViewportFeatures()
+            viewportFeaturesSuspended = false
+            viewportSession = nil
+            configureNumberedSource(source)
+            lineIndex = index
+            indexedDocument = IndexedDocument(source: source, display: text as NSString, index: index, notice: notice)
+            updatingIndexedSurface = true
+            scrollView.documentView = indexedSurface
+            indexedSurface.addSubview(textView)
+            textView.isVerticallyResizable = false
+            textView.autoresizingMask = []
+            resizeIndexedSurface()
+            scrollView.contentView.scroll(to: origin)
+            updatingIndexedSurface = false
+            updateIndexedWindow(force: true, selection: selection)
+        } else if compatible, isSoftWrappingEnabled == wraps, let storage = textView.textStorage {
+            suspendViewportFeatures()
+            viewportFeaturesSuspended = false
+            viewportSession = nil
+            clearWindowHighlights()
+            lineIndex = nil
+            configureNumberedSource(source)
+            let suffix = (text as NSString).substring(from: storage.length)
+            // Preserve the visible prefix and its selection, especially for a
+            // giant wrapped paragraph where replacing it triggers extra layout.
+            editStyleStorage { storage in
+                storage.append(NSAttributedString(string: suffix, attributes: self.storageBaseAttributes))
+                // Final tokens may cross the former EOF. Evict provisional fonts as well as colors.
+                storage.setAttributes(self.storageBaseAttributes, range: NSRange(location: 0, length: priorText.utf16.count))
+            }
+            textView.setSelectedRange(selection)
+            prepareLineIndexIfNeeded()
+        } else {
+            displayPlainText(text, requiresSoftWrap: wraps, numberedSource: source)
+            if compatible { textView.setSelectedRange(selection) }
+        }
+        if compatible, index == nil {
+            scrollView.contentView.scroll(to: origin)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    private var indexedRowHeight: CGFloat {
+        ceil(cachedRegularFont.ascender - cachedRegularFont.descender + cachedRegularFont.leading)
+    }
+
+    private func resizeIndexedSurface() {
+        guard let indexedDocument else { return }
+        let clip = scrollView.contentView.bounds
+        // Keep the horizontal range stable. Eligible rows are bounded to 512
+        // columns, but only grow to the width of actual windows when needed.
+        let width = max(clip.width, indexedSurface.frame.width, textView.frame.width)
+        let height = CGFloat(indexedDocument.index.count) * indexedRowHeight + 2 * textView.textContainerInset.height
+        if indexedSurface.frame.size != NSSize(width: width, height: height) {
+            indexedSurface.setFrameSize(NSSize(width: width, height: height))
+        }
+    }
+
+    private func updateIndexedWindow(force: Bool = false, selection: NSRange? = nil) {
+        guard let doc = indexedDocument, !updatingIndexedSurface else { return }
+        updatingIndexedSurface = true
+        defer { updatingIndexedSurface = false }
+        resizeIndexedSurface()
+        let clip = scrollView.contentView
+        let origin = clip.bounds.origin
+        let rowHeight = indexedRowHeight
+        let visibleFirst = min(doc.index.count, max(1, Int(max(0, origin.y - textView.textContainerInset.height) / rowHeight) + 1))
+        let visibleLast = min(doc.index.count, visibleFirst + Int(ceil(clip.bounds.height / rowHeight)) + 1)
+        guard force || visibleFirst < indexedRows.lowerBound || visibleLast >= indexedRows.upperBound
+            || (indexedRows.lowerBound > 1 && visibleFirst - indexedRows.lowerBound < 8)
+            || (indexedRows.upperBound <= doc.index.count && indexedRows.upperBound - visibleLast <= 8) else { return }
+        let first = max(1, visibleFirst - 32)
+        let end = min(doc.index.count + 1, visibleLast + 33)
+        let oldSelection = textView.selectedRange()
+        let globalSelection = selection ?? NSRange(location: windowOffset + oldSelection.location, length: oldSelection.length)
+        windowOffset = doc.index.offset(ofLine: first)
+        indexedRows = first..<end
+        let range = NSRange(location: windowOffset, length: doc.index.offset(ofLine: end) - windowOffset)
+        viewportHighlightTask?.cancel()
+        viewportHighlightTask = nil
+        requestedHighlightWindow = nil
+        clearWindowHighlights()
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = rowHeight
+        paragraph.maximumLineHeight = rowHeight
+        var attributes = storageBaseAttributes
+        attributes[.paragraphStyle] = paragraph
+        textView.setFrameSize(NSSize(width: max(clip.bounds.width, textView.frame.width),
+                                     height: CGFloat(end - first + 2) * rowHeight + 2 * textView.textContainerInset.height))
+        textView.setFrameOrigin(NSPoint(x: 0, y: CGFloat(first - 1) * rowHeight))
+        textView.textStorage?.setAttributedString(NSAttributedString(string: doc.display.substring(with: range), attributes: attributes))
+        noticeHighlight = localBatch(doc.notice)
+        if let noticeHighlight { appendHighlightBatch(noticeHighlight); updateStoredNoticeColor() }
+        if globalSelection.location >= range.location, NSMaxRange(globalSelection) <= NSMaxRange(range) {
+            textView.setSelectedRange(NSRange(location: globalSelection.location - windowOffset, length: globalSelection.length))
+        } else {
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+        }
+        resizeIndexedSurface()
+        clip.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clip)
+        textView.needsLayout = true
+        scheduleViewportFeatures()
+    }
+
+    private func clearWindowHighlights() {
+        tokenIndex.reset()
+        installedHighlightWindow = nil
+        activeHighlightRange = nil
+        paintedStorageRange = nil
+        lastVisibleHighlightRange = nil
+        noticeHighlight = nil
+        lineGutter.rows = []
+        isHighlightingLimited = false
+    }
+
+    private func removeIndexedSurface() {
+        guard indexedDocument != nil else { return }
+        indexedDocument = nil
+        indexedRows = 1..<1
+        windowOffset = 0
+        textView.removeFromSuperview()
+        scrollView.documentView = textView
+        indexedSurface.setFrameSize(.zero)
+        textView.setFrameOrigin(.zero)
+        textView.isVerticallyResizable = true
+    }
+
+    private func materializeIndexedDocument() {
+        guard let doc = indexedDocument else { return }
+        let offset = windowOffset
+        let selection = textView.selectedRange()
+        let origin = scrollView.contentView.bounds.origin
+        let session = viewportSession
+        displayPlainText(doc.display as String, requiresSoftWrap: false, numberedSource: doc.source)
+        if let session { startViewportHighlighting(session, initial: nil, notice: doc.notice) }
+        textView.setSelectedRange(NSRange(location: offset + selection.location, length: selection.length))
+        layoutSubtreeIfNeeded()
+        scrollView.contentView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func localBatch(_ batch: HighlightedRangeBatch?) -> HighlightedRangeBatch? {
+        guard let batch, let storage = textView.textStorage else { return nil }
+        guard indexedDocument != nil else { return batch }
+        let source = NSRange(location: windowOffset, length: storage.length)
+        let intersection = NSIntersectionRange(batch.range, source)
+        guard intersection.length > 0 else { return nil }
+        return HighlightedRangeBatch(
+            range: NSRange(location: intersection.location - windowOffset, length: intersection.length),
+            spans: batch.spans.compactMap { span in
+                let clip = NSIntersectionRange(span.range, intersection)
+                return clip.length > 0 ? TokenSpan(clip.location - windowOffset, clip.length, span.kind) : nil
+            }
+        )
+    }
+
     func startViewportHighlighting(_ session: ViewportHighlightSession, initial: HighlightedRangeBatch?,
                                    notice: HighlightedRangeBatch? = nil) {
         viewportSession = session
         if let layout = textView.textLayoutManager, let content = layout.textContentManager {
             layout.invalidateRenderingAttributes(for: content.documentRange)
         }
+        let notice = localBatch(notice)
         noticeHighlight = notice
         if let initial {
             activeHighlightRange = initial.range
@@ -818,7 +1016,7 @@ final class CodePreviewView: NSView {
         }
         if let notice { appendHighlightBatch(notice); updateStoredNoticeColor() }
         if let initial {
-            // The first screen should already have colors before the host presents it.
+            // Text is already available; seed colors while the viewport settles.
             paintVisibleHighlight(NSRange(location: initial.range.location, length: min(initial.range.length, 2_048)),
                                   beforePresentation: true)
         }
@@ -896,6 +1094,8 @@ final class CodePreviewView: NSView {
     }
 
     @objc private func clipBoundsChanged() {
+        guard !updatingIndexedSurface else { return }
+        updateIndexedWindow()
         guard !viewportFeaturesSuspended, viewportSession != nil || lineNumbersEnabled else { return }
         let bounds = scrollView.contentView.bounds
         guard bounds != lastClipBounds else { return }
@@ -929,6 +1129,7 @@ final class CodePreviewView: NSView {
 
     override func layout() {
         super.layout()
+        updateIndexedWindow()
         scheduleViewportFeatures()
     }
 
@@ -987,11 +1188,11 @@ final class CodePreviewView: NSView {
             let firstVisible = firstLineEnding(after: visible.minY)
 
             if self.lineNumbersEnabled, let lineIndex = self.lineIndex,
-               fragmentRange.location <= self.sourceLength, firstVisible < lines.count {
+               self.windowOffset + fragmentRange.location <= self.sourceLength, firstVisible < lines.count {
                 let firstLine = lines[firstVisible]
                 let y = frame.minY + firstLine.typographicBounds.minY
                 if y < visible.maxY {
-                    let number = lineIndex.lineNumber(at: fragmentRange.location)
+                    let number = lineIndex.lineNumber(at: self.windowOffset + fragmentRange.location)
                     if rows.last?.number != number {
                         let labelHeight = self.lineGutter.font.ascender - self.lineGutter.font.descender
                         var centeredY = y + (firstLine.typographicBounds.height - labelHeight) / 2
@@ -1043,7 +1244,8 @@ final class CodePreviewView: NSView {
     }
 
     private func updateViewportHighlighting(for offsets: NSRange) {
-        guard let session = viewportSession, let window = session.window(around: offsets),
+        let global = NSRange(location: windowOffset + offsets.location, length: offsets.length)
+        guard let session = viewportSession, let window = session.window(around: global),
               window != requestedHighlightWindow else { return }
         viewportHighlightTask?.cancel()
         if window == installedHighlightWindow {
@@ -1065,6 +1267,7 @@ final class CodePreviewView: NSView {
     }
 
     private func installViewportHighlight(_ batch: HighlightedRangeBatch) {
+        guard let batch = localBatch(batch) else { return }
         tokenIndex.reset()
         isHighlightingLimited = false
         activeHighlightRange = batch.range
@@ -1504,8 +1707,20 @@ final class CodePreviewView: NSView {
         defer {
             PreviewPerformance.signposter.endInterval("ApplyFontSize", interval)
         }
+        let previousRowHeight = indexedRowHeight
         rebuildThemeCache()
         updateGutterStyle()
+        if indexedDocument != nil {
+            let clip = scrollView.contentView
+            var origin = clip.bounds.origin
+            origin.y *= indexedRowHeight / previousRowHeight
+            updatingIndexedSurface = true
+            resizeIndexedSurface()
+            clip.scroll(to: origin)
+            updatingIndexedSurface = false
+            updateIndexedWindow(force: true)
+            return
+        }
         // Font is a layout-affecting attribute. TextKit 2 intentionally ignores
         // it in rendering attributes, which are only for paint-time styling.
         // Update NSTextStorage so both glyph metrics and drawing use the new size.
