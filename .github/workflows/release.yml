@@ -61,6 +61,9 @@ jobs:
 
           print "version=$host_version" >> "$GITHUB_OUTPUT"
 
+      - name: Prepare release notes
+        run: bash Scripts/render-release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/lightquicklook-release-notes.md"
+
       - name: Show Xcode version
         run: xcodebuild -version
 
@@ -89,5 +92,5 @@ jobs:
             --fail-on-no-commits \
             --latest \
             --title "LightQuickLook ${VERSION}" \
-            --notes "This build is ad hoc signed and is not notarized by Apple. Review the installation and Gatekeeper instructions in the README before opening it." \
+            --notes "$(cat "$RUNNER_TEMP/lightquicklook-release-notes.md")" \
             --generate-notes
