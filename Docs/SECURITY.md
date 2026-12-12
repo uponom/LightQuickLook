@@ -23,6 +23,7 @@ There is no network client/server, automation, camera, microphone, location, con
 - accounts and identifiers: none;
 - update checks and background services: none;
 - UI preferences: the theme is stored locally in `UserDefaults`; previewed file contents are not stored there;
+- Find in preview: query and match ranges stay in memory for the current preview; there is no search history, system-wide text monitoring, or new entitlement;
 - third-party runtime dependencies: zero;
 - third-party build dependencies: zero;
 - copied external source files: zero.
@@ -33,7 +34,9 @@ Reads are capped at 8 MiB. The loader opens the final path without following sym
 
 Syntax highlighting retains at most 250,000 token spans for the current viewport and nearby text. Scrolling replaces that window; earlier text does not consume the new window's budget. The lexer retains checkpoints rather than token spans for skipped text. Eligible large documents use indexed layout, while non-indexed text uses native layout with suspicious-content protection enabled. The read and token caps are not a hard memory or latency limit for layout; see the [large wrapped line measurements](PERFORMANCE.md#progressive-startup-and-indexed-scrolling-150).
 
-The Carbon registrations for Command-minus and Command-plus are limited to the active preview. Finder owns its Quick Look panel, so the extension also checks that the preview is visible, Finder is frontmost, and its foremost document or floating window matches the preview panel. The check uses window metadata, not screen contents or a global keyboard event monitor. The action rechecks that scope before changing the font size, and registrations stop when the preview is dismissed or leaves the foreground.
+The Carbon registrations for Command-minus and Command-plus are limited to the active preview. Command-F is registered only for the active floating Finder Quick Look window, not for Finder's inline preview or ordinary windows. The extension checks visibility, the foreground app and window metadata rather than screen contents or a global keyboard event monitor. The action rechecks that scope; registrations stop when the preview is dismissed or leaves the foreground. Ordinary search characters are handled by a native field editor only after explicit activation.
+
+The search editor only takes focus in response to an explicit search action. Losing focus does not arm a keyboard recovery or register unmodified arrow keys as system hotkeys.
 
 ## Release validation and CI
 

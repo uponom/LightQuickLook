@@ -14,6 +14,7 @@ private final class CarbonCallbackContext: @unchecked Sendable {
 private final class CarbonRegistrationState: @unchecked Sendable {
     var eventHandler: EventHandlerRef?
     var hotKeys: [EventHotKeyRef] = []
+    var findHotKey: EventHotKeyRef?
 }
 
 @MainActor
@@ -21,6 +22,7 @@ final class FontSizeHotKeyMonitor {
     enum Action: UInt32, Equatable {
         case decrease = 1
         case increase = 2
+        case find = 3
     }
 
     struct Shortcut: Equatable {
@@ -52,6 +54,8 @@ final class FontSizeHotKeyMonitor {
             identifier: Action.increase.rawValue
         ),
     ]
+    static let findShortcut = Shortcut(action: .find, keyCode: UInt32(kVK_ANSI_F),
+                                       modifiers: UInt32(cmdKey), identifier: Action.find.rawValue)
 
     private static let logger = Logger(
         subsystem: "io.github.uponom.LightQuickLook.Preview",
@@ -124,6 +128,27 @@ final class FontSizeHotKeyMonitor {
     }
 
     @discardableResult
+    func setFindEnabled(_ enabled: Bool) -> Bool {
+        if !enabled {
+            if let findHotKey = registration.findHotKey { UnregisterEventHotKey(findHotKey) }
+            registration.findHotKey = nil
+            return true
+        }
+        guard registration.findHotKey == nil else { return true }
+        guard registration.eventHandler != nil else { return false }
+        let shortcut = Self.findShortcut
+        let status = RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers,
+                                       EventHotKeyID(signature: Self.signature, id: shortcut.identifier),
+                                       GetApplicationEventTarget(), OptionBits(kEventHotKeyNoOptions), &registration.findHotKey)
+        if status != noErr {
+            Self.logger.error("Unable to register Command-F for Quick Look: \(status)")
+        } else {
+            Self.logger.info("Registered Command-F for Quick Look")
+        }
+        return status == noErr && registration.findHotKey != nil
+    }
+
+    @discardableResult
     func route(signature: OSType, identifier: UInt32) -> Bool {
         guard signature == Self.signature, let action = Action(rawValue: identifier) else { return false }
         actionHandler(action)
@@ -165,6 +190,7 @@ final class FontSizeHotKeyMonitor {
     }
 
     private func stop(preservingStatuses: Bool) {
+        setFindEnabled(false)
         for hotKey in registration.hotKeys {
             UnregisterEventHotKey(hotKey)
         }
@@ -180,6 +206,7 @@ final class FontSizeHotKeyMonitor {
     }
 
     deinit {
+        if let findHotKey = registration.findHotKey { UnregisterEventHotKey(findHotKey) }
         for hotKey in registration.hotKeys {
             UnregisterEventHotKey(hotKey)
         }

@@ -8,13 +8,23 @@ private final class SendableCounter: @unchecked Sendable {
     var value = 0
 }
 
+@MainActor
+private final class SearchStorageEditRecorder: NSObject {
+    var ranges: [NSRange] = []
+
+    @objc func didProcessEditing(_ notification: Notification) {
+        if let storage = notification.object as? NSTextStorage { ranges.append(storage.editedRange) }
+    }
+}
+
 final class LanguageAndDecoderTests: XCTestCase {
     @MainActor
     func testToolbarOrderAndAboutCardHover() async throws {
         let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         view.layoutSubtreeIfNeeded()
         let views = descendants(of: NSView.self, in: view)
-        let order = ["decreaseFontSize", "increaseFontSize", "lightTheme", "darkTheme", "automaticTheme", "lineNumbers", "aboutTrigger"]
+        let order = ["previewSearch", "previousSearchMatch", "nextSearchMatch", "decreaseFontSize",
+                     "increaseFontSize", "lightTheme", "darkTheme", "automaticTheme", "lineNumbers", "aboutTrigger"]
         let controls = try order.map { identifier in
             try XCTUnwrap(views.first { $0.identifier?.rawValue == identifier })
         }
@@ -950,7 +960,13 @@ final class LanguageAndDecoderTests: XCTestCase {
             signature: FontSizeHotKeyMonitor.signature,
             identifier: FontSizeHotKeyMonitor.Action.increase.rawValue
         ))
-        XCTAssertEqual(actions, [.decrease, .increase])
+        XCTAssertEqual(FontSizeHotKeyMonitor.findShortcut.keyCode, UInt32(kVK_ANSI_F))
+        XCTAssertEqual(FontSizeHotKeyMonitor.findShortcut.modifiers, UInt32(cmdKey))
+        XCTAssertTrue(monitor.route(
+            signature: FontSizeHotKeyMonitor.signature,
+            identifier: FontSizeHotKeyMonitor.findShortcut.identifier
+        ))
+        XCTAssertEqual(actions, [.decrease, .increase, .find])
     }
 
     @MainActor
@@ -1015,6 +1031,498 @@ final class LanguageAndDecoderTests: XCTestCase {
         window.contentView = NSView()
         XCTAssertFalse(view.isKeyboardMonitorInstalled)
         XCTAssertFalse(view.isSystemHotKeyMonitorRunning)
+    }
+
+    func testLiteralPreviewSearchUsesUTF16AndFindsNeighborsWithoutWrapping() throws {
+        let source = "🦊 [a.B] café [A.b] CAFE"
+        let ns = source as NSString
+        let first = try XCTUnwrap(PreviewTextSearch.first(in: source, query: "[a.b]", startingAt: 0))
+        let last = try XCTUnwrap(PreviewTextSearch.neighbors(in: source, query: "[a.b]", around: first).next)
+        XCTAssertEqual(first.location, 3)
+        XCTAssertEqual(ns.substring(with: first), "[a.B]")
+        XCTAssertEqual(ns.substring(with: last), "[A.b]")
+        XCTAssertNil(try PreviewTextSearch.neighbors(in: source, query: "[a.b]", around: first).previous)
+        XCTAssertNil(try PreviewTextSearch.neighbors(in: source, query: "[a.b]", around: last).next)
+        XCTAssertEqual(try PreviewTextSearch.neighbors(in: source, query: "[a.b]", around: last).previous, first)
+        XCTAssertEqual(try PreviewTextSearch.first(in: source, query: "[a.b]", startingAt: first.location + 1), last)
+        XCTAssertEqual(try PreviewTextSearch.first(in: source, query: "[a.b]", startingAt: ns.length), first)
+        XCTAssertEqual(try PreviewTextSearch.first(in: "xxMATCH", query: "MATCH", startingAt: 4), NSRange(location: 2, length: 5))
+        XCTAssertNil(try PreviewTextSearch.first(in: source, query: "a.*b", startingAt: 0))
+        XCTAssertNil(try PreviewTextSearch.first(in: source, query: "", startingAt: 0))
+        XCTAssertNil(try PreviewTextSearch.first(in: source, query: String(repeating: "a", count: 1025), startingAt: 0))
+    }
+
+    @MainActor
+    func testPreviewSearchKeyboardRoutingAndRapidEdits() async throws {
+        let rect = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let view = CodePreviewView(frame: rect)
+        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        let field = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first { $0.identifier?.rawValue == "previewSourceText" })
+        let status = try XCTUnwrap(descendants(of: NSTextField.self, in: view).first { $0.identifier?.rawValue == "previewSearchStatus" })
+        let source = "Zero Fox FOX"
+        view.displayPlainText(source + "\nPreview truncated", requiresSoftWrap: false)
+        view.setSearchSource(source, complete: true)
+        window.makeFirstResponder(text)
+        func key(_ characters: String, _ keyCode: UInt16, _ flags: NSEvent.ModifierFlags = [],
+                 windowNumber: Int? = nil) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                          windowNumber: windowNumber ?? window.windowNumber, context: nil,
+                                          characters: characters, charactersIgnoringModifiers: characters,
+                                          isARepeat: false, keyCode: keyCode))
+        }
+        let unrelated = NSWindow()
+        XCTAssertNotNil(view.filterMonitoredKeyDown(try key("x", 7, windowNumber: unrelated.windowNumber)))
+        XCTAssertNotNil(view.filterMonitoredKeyDown(try key(" ", 49)))
+        XCTAssertNotNil(view.filterMonitoredKeyDown(try key("\u{f701}", 125)))
+        XCTAssertNotNil(view.filterMonitoredKeyDown(try key("c", 8, [.command])))
+        XCTAssertNotNil(view.filterMonitoredKeyDown(try key("f", 3)))
+        XCTAssertNotNil(view.filterMonitoredKeyDown(try key("f", 3, [.command], windowNumber: unrelated.windowNumber)))
+        XCTAssertNil(view.filterMonitoredKeyDown(try key("f", 3, [.command])))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.string, "")
+        for (char, code): (String, UInt16) in [("f", 3), ("o", 31), ("x", 7)] {
+            let event = try key(char, code)
+            XCTAssertNotNil(view.filterMonitoredKeyDown(event))
+            editor.keyDown(with: event)
+        }
+        try await waitForSearch { view.searchMatch == NSRange(location: 5, length: 3) }
+        let down = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "nextSearchMatch" })
+        try await waitForSearch { down.isEnabled }
+        XCTAssertTrue(view.control(field, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:))))
+        XCTAssertEqual(view.searchMatch, NSRange(location: 9, length: 3))
+        XCTAssertTrue(window.firstResponder === editor, "Revealing a result must not steal typing focus")
+        editor.setSelectedRange(NSRange(location: 0, length: 3))
+        editor.insertText("Preview truncated", replacementRange: NSRange(location: 0, length: 3))
+        try await waitForSearch { status.stringValue == "No matches" }
+        XCTAssertNil(view.searchMatch, "The synthetic truncation notice is not source")
+        XCTAssertTrue(view.control(field, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        XCTAssertEqual(field.stringValue, "")
+        XCTAssertTrue(window.firstResponder === text)
+    }
+
+    @MainActor
+    func testFinderSearchPanelOwnsTheEditorAndClosesOnDismissal() async throws {
+        let rect = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let view = CodePreviewView(frame: rect)
+        let hostedWindow = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        hostedWindow.contentView = view
+        defer { view.endSearch(); hostedWindow.orderOut(nil); hostedWindow.contentView = NSView() }
+        let source = "first Zebra, second ZEBRA"
+        view.displayPlainText(source, requiresSoftWrap: false)
+        view.setSearchSource(source, complete: true)
+        let target = CodePreviewView.FinderPreviewTarget(windowID: 1, frame: CGRect(x: 30, y: 80, width: 800, height: 530))
+        view.finderPreviewTargetProvider = { target }
+        XCTAssertTrue(view.showFinderSearch(attachedTo: target))
+        let panel = try XCTUnwrap(NSApp.windows.first { $0.title == "Find in LightQuickLook" && $0.isVisible })
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(panel.canBecomeKey)
+        let content = try XCTUnwrap(panel.contentView)
+        let input = try XCTUnwrap(descendants(of: NSSearchField.self, in: content).first)
+        let editor = try XCTUnwrap(input.currentEditor() as? NSTextView)
+        let inline = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertFalse(hostedWindow.firstResponder === editor)
+        for (char, code): (String, UInt16) in [("z", 6), ("e", 14), ("b", 11), ("r", 15), ("a", 0)] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                      timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                                      characters: char, charactersIgnoringModifiers: char,
+                                                      isARepeat: false, keyCode: code))
+            panel.sendEvent(event)
+        }
+        XCTAssertEqual(editor.string, "zebra")
+        XCTAssertEqual(inline.stringValue, "zebra")
+        let first = NSRange(location: 6, length: 5)
+        try await waitForSearch { view.searchMatch == first }
+        let next = try XCTUnwrap(descendants(of: NSButton.self, in: content).first { $0.identifier?.rawValue == "editor-nextSearchMatch" })
+        let previous = try XCTUnwrap(descendants(of: NSButton.self, in: content).first { $0.identifier?.rawValue == "editor-previousSearchMatch" })
+        try await waitForSearch { next.isEnabled }
+        next.performClick(nil)
+        XCTAssertEqual(view.searchMatch, NSRange(location: 20, length: 5))
+        XCTAssertTrue(panel.firstResponder === editor, "Mouse navigation must leave the panel's editor focused")
+        try await waitForSearch { previous.isEnabled && !next.isEnabled }
+        func arrow(_ character: String, _ keyCode: Int, modifiers: NSEvent.ModifierFlags = [.function, .numericPad]) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                          timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                          characters: character, charactersIgnoringModifiers: character,
+                                          isARepeat: false, keyCode: UInt16(keyCode)))
+        }
+        panel.sendEvent(try arrow("\u{f700}", kVK_UpArrow))
+        XCTAssertEqual(view.searchMatch, first)
+        try await waitForSearch { next.isEnabled && !previous.isEnabled }
+        panel.sendEvent(try arrow("\u{f700}", kVK_UpArrow))
+        XCTAssertEqual(view.searchMatch, first, "Up at the first result must not wrap")
+        panel.sendEvent(try arrow("\u{f701}", kVK_DownArrow))
+        XCTAssertEqual(view.searchMatch, NSRange(location: 20, length: 5))
+        try await waitForSearch { previous.isEnabled && !next.isEnabled }
+        panel.sendEvent(try arrow("\u{f701}", kVK_DownArrow))
+        XCTAssertEqual(view.searchMatch, NSRange(location: 20, length: 5), "Down at the last result must not wrap")
+        let cancel = try XCTUnwrap((input.cell as? NSSearchFieldCell)?.cancelButtonCell)
+        let action = try XCTUnwrap(cancel.action)
+        XCTAssertTrue(NSApp.sendAction(action, to: cancel.target, from: cancel))
+        XCTAssertFalse(panel.isVisible, "Cancel must give the keyboard back to Finder")
+        XCTAssertEqual(editor.string, "")
+        XCTAssertEqual(inline.stringValue, "")
+        XCTAssertNil(view.searchMatch)
+        XCTAssertFalse(previous.isEnabled)
+        XCTAssertFalse(next.isEnabled)
+        view.synchronizeFinderSearch(with: target)
+        XCTAssertFalse(panel.isVisible, "The same foreground preview must not reopen an editor after clearing")
+        XCTAssertTrue(view.showFinderSearch(attachedTo: target))
+        let reopened = try XCTUnwrap(input.currentEditor() as? NSTextView)
+        reopened.insertText("zebra", replacementRange: NSRange(location: 0, length: 0))
+        try await waitForSearch { next.isEnabled }
+        XCTAssertEqual(view.searchMatch, first, "Search works again after explicitly reopening the editor")
+        view.endSearch()
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(inline.stringValue, "")
+        XCTAssertNil(view.searchMatch)
+    }
+
+    @MainActor
+    func testFinderSearchReleasesFocusOnWindowSwitchAndMove() async throws {
+        let frame = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let view = CodePreviewView(frame: frame)
+        let host = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        host.contentView = view
+        defer { view.endSearch(); host.orderOut(nil); host.contentView = NSView() }
+        let target = CodePreviewView.FinderPreviewTarget(windowID: 1, frame: frame)
+        let moved = CodePreviewView.FinderPreviewTarget(windowID: 1, frame: frame.offsetBy(dx: 30, dy: 20))
+        let other = CodePreviewView.FinderPreviewTarget(windowID: 2, frame: frame)
+        let source = "alpha first\nALPHA next"
+        view.displayPlainText(source, requiresSoftWrap: false)
+        view.setSearchSource(source, complete: true)
+        XCTAssertTrue(view.showFinderSearch(attachedTo: target))
+        let panel = try XCTUnwrap(NSApp.windows.first { $0.title == "Find in LightQuickLook" && $0.isVisible })
+        let inline = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        let field = try XCTUnwrap(descendants(of: NSSearchField.self, in: try XCTUnwrap(panel.contentView)).first)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("alpha", replacementRange: NSRange(location: 0, length: 0))
+        let next = try XCTUnwrap(descendants(of: NSButton.self, in: view)
+            .first { $0.identifier?.rawValue == "nextSearchMatch" })
+        try await waitForSearch { next.isEnabled }
+
+        for newTarget in [nil, other, moved] {
+            XCTAssertTrue(view.showFinderSearch(attachedTo: target))
+            view.synchronizeFinderSearch(with: newTarget)
+            XCTAssertFalse(panel.isVisible, "Leaving, switching or moving a preview must dismiss the keyboard editor")
+            view.synchronizeFinderSearch(with: target)
+            XCTAssertFalse(panel.isVisible, "Returning to the preview must not take the keyboard back")
+            XCTAssertEqual(inline.stringValue, "alpha")
+        }
+
+        XCTAssertTrue(view.showFinderSearch(attachedTo: target))
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view)
+            .first { $0.identifier?.rawValue == "previewSourceText" })
+        view.releaseFinderSearchFocus() // The native source mouse-down calls the same path.
+        host.makeFirstResponder(text)
+        let selection = (source as NSString).range(of: "first")
+        text.setSelectedRange(selection)
+        view.synchronizeFinderSearch(with: target)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(text.selectedRange(), selection)
+        XCTAssertTrue(host.firstResponder === text)
+
+        for (characters, code, modifiers): (String, Int, NSEvent.ModifierFlags) in
+            [("\u{f701}", kVK_DownArrow, []), ("\u{f700}", kVK_UpArrow, []), ("c", kVK_ANSI_C, [.command])] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                                       timestamp: 0, windowNumber: host.windowNumber, context: nil,
+                                                       characters: characters, charactersIgnoringModifiers: characters,
+                                                       isARepeat: false, keyCode: UInt16(code)))
+            XCTAssertNotNil(view.filterMonitoredKeyDown(event), "Source selection must not intercept Finder keys")
+        }
+        next.performClick(nil)
+        XCTAssertEqual(view.searchMatch, (source as NSString).range(of: "ALPHA"))
+        XCTAssertFalse(panel.isVisible, "The toolbar match buttons navigate without taking keyboard focus")
+    }
+
+    @MainActor
+    func testToolbarCancelClearsMatchesEvenWithoutAFieldEditor() async throws {
+        let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 480))
+        let field = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first { $0.identifier?.rawValue == "previewSourceText" })
+        let next = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "nextSearchMatch" })
+        let source = "alpha ALPHA"
+        view.displayPlainText(source, requiresSoftWrap: false)
+        view.setSearchSource(source, complete: true)
+        field.stringValue = "alpha"
+        view.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        try await waitForSearch { next.isEnabled }
+        let cancel = try XCTUnwrap((field.cell as? NSSearchFieldCell)?.cancelButtonCell)
+        XCTAssertNil(field.currentEditor())
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(cancel.action), to: cancel.target, from: cancel))
+        XCTAssertEqual(field.stringValue, "")
+        XCTAssertNil(view.searchMatch)
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertNil(text.textStorage?.attribute(.backgroundColor, at: 0, effectiveRange: nil), "Clear removes the match mark")
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertNil(view.searchMatch, "A completed older search must not restore the mark")
+    }
+
+    @MainActor
+    func testSearchReevaluatesOnFullLoadAndNavigatesIndexedFile() async throws {
+        let rect = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let view = CodePreviewView(frame: rect)
+        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        let field = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        let status = try XCTUnwrap(descendants(of: NSTextField.self, in: view).first { $0.identifier?.rawValue == "previewSearchStatus" })
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first { $0.identifier?.rawValue == "previewSourceText" })
+        let buttons = descendants(of: NSButton.self, in: view)
+        let previous = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "previousSearchMatch" })
+        let next = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "nextSearchMatch" })
+        let row = "{\"id\":123,\"name\":\"ordinary preview row\"}\n"
+        let prefix = String(repeating: row, count: 350)
+        let source = prefix + String(repeating: row, count: 18_000) + "{\"value\":\"needle FIRST\"}\n"
+            + String(repeating: row, count: 38_000) + "{\"value\":\"NEEDLE SECOND\"}\n" + String(repeating: row, count: 12_000)
+        let first = (source as NSString).range(of: "needle")
+        let second = (source as NSString).range(of: "NEEDLE")
+        view.displayPlainText(prefix, requiresSoftWrap: false)
+        view.setSearchSource(prefix, complete: false)
+        field.stringValue = "NeEdLe"
+        view.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        XCTAssertEqual(status.stringValue, "Searching…")
+        XCTAssertNil(view.searchMatch)
+        let index = try XCTUnwrap(LogicalLineIndex.forIndexedPreview(text: source))
+        view.finishLoadingText(source, source: source, wraps: false, index: index, notice: nil, preservingPrefix: true)
+        view.setSearchSource(source, complete: true)
+        try await waitForSearch { next.isEnabled }
+        XCTAssertFalse(previous.isEnabled)
+        XCTAssertEqual(view.searchMatch, first)
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100_000)
+        XCTAssertTrue(text.string.contains("needle FIRST"))
+        let local = NSRange(try XCTUnwrap(text.string.range(of: "needle")), in: text.string)
+        XCTAssertNotNil(text.textStorage?.attribute(.backgroundColor, at: local.location, effectiveRange: nil))
+        next.performClick(nil)
+        try await waitForSearch { previous.isEnabled }
+        XCTAssertFalse(next.isEnabled)
+        XCTAssertEqual(view.searchMatch, second)
+        XCTAssertTrue(text.string.contains("NEEDLE SECOND"))
+        previous.performClick(nil)
+        try await waitForSearch { next.isEnabled }
+        XCTAssertEqual(view.searchMatch, first)
+        XCTAssertFalse(scroll.documentView === text)
+        XCTAssertLessThan(text.string.utf16.count, 15_000)
+        view.reset()
+        XCTAssertNil(view.searchMatch)
+        XCTAssertEqual(field.stringValue, "")
+        XCTAssertFalse(next.isEnabled)
+    }
+
+    @MainActor
+    private func waitForSearch(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Search did not reach expected state", file: file, line: line)
+    }
+
+    @MainActor
+    func testWrappedSearchCentersAMatchAndKeepsSourceSelection() async throws {
+        let rect = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let preview = CodePreviewView(frame: rect)
+        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = preview
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        let field = try XCTUnwrap(descendants(of: NSSearchField.self, in: preview).first)
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: preview).first)
+        let sourceTextView = try XCTUnwrap(scroll.documentView as? NSTextView)
+        let filler = String(repeating: "{\"value\":\"ordinary preview row\"},", count: 8_000)
+        let source = "[" + filler + "{\"value\":\"centered needle\"}," + filler + "{}]"
+        preview.displayPlainText(source, requiresSoftWrap: true)
+        preview.setSearchSource(source, complete: true)
+        let selection = NSRange(location: 1, length: 5)
+        sourceTextView.setSelectedRange(selection)
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        field.stringValue = "centered needle"
+        preview.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        let match = (source as NSString).range(of: field.stringValue)
+        try await waitForSearch { preview.searchMatch == match }
+        XCTAssertEqual(sourceTextView.selectedRange(), selection)
+        XCTAssertNotNil(sourceTextView.textStorage?.attribute(.backgroundColor, at: match.location, effectiveRange: nil))
+        let position = try XCTUnwrap(scroll.verticalScroller?.doubleValue)
+        XCTAssertEqual(position, 0.5, accuracy: 0.04)
+    }
+
+    @MainActor
+    func testTerraformSearchJumpsDisplayMatchAndNeighboringRows() async throws {
+        let rect = NSRect(x: 0, y: 0, width: 720, height: 440)
+        let view = CodePreviewView(frame: rect)
+        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        let field = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first { $0.identifier?.rawValue == "previewSourceText" })
+        let buttons = descendants(of: NSButton.self, in: view)
+        let next = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "nextSearchMatch" })
+        let previous = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "previousSearchMatch" })
+        let marker = "    {\"enabled\": false, \"name\": \"match\"},\n"
+        let short = "    {\"enabled\": true, \"name\": \"filler\"},\n"
+        let long = "    {\"name\": \"" + String(repeating: "wide text for wrap ", count: 1_050) + "\"},\n"
+
+        for indexed in [true, false] {
+            view.reset()
+            let filler = indexed ? String(repeating: short, count: 9_000)
+                                 : String(repeating: long + String(repeating: short, count: 69), count: 45)
+            let source = "{\"version\":4,\"resources\":[\n" + marker + filler + marker + filler + marker + "{}\n]}\n"
+            let matches = try XCTUnwrap(try PreviewTextSearch.first(in: source, query: "fals", startingAt: 0))
+            let middle = try XCTUnwrap(try PreviewTextSearch.neighbors(in: source, query: "fals", around: matches).next)
+            let last = try XCTUnwrap(try PreviewTextSearch.neighbors(in: source, query: "fals", around: middle).next)
+            let index = try LogicalLineIndex.forIndexedPreview(text: source)
+            XCTAssertEqual(index != nil, indexed)
+            XCTAssertEqual(TextLayoutPolicy.requiresSoftWrap(source), !indexed)
+            view.finishLoadingText(source, source: source, wraps: !indexed, index: index, notice: nil,
+                                   preservingPrefix: false)
+            XCTAssertEqual(scroll.documentView === text, !indexed)
+            view.setSearchSource(source, complete: true)
+            let firstBatch = try HighlightPipeline.initialBatch(text: source, language: .json)
+            view.startViewportHighlighting(ViewportHighlightSession(text: source, language: .json, initial: firstBatch),
+                                           initial: indexed ? nil : firstBatch?.batch)
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            let edits = SearchStorageEditRecorder()
+            NotificationCenter.default.addObserver(edits, selector: #selector(SearchStorageEditRecorder.didProcessEditing(_:)),
+                                                   name: NSTextStorage.didProcessEditingNotification, object: text.textStorage)
+            defer { NotificationCenter.default.removeObserver(edits) }
+
+            func checkViewport(_ result: NSRange) throws {
+                XCTAssertEqual(view.searchMatch, result)
+                let storage = try XCTUnwrap(text.textStorage)
+                var marked: NSRange?
+                storage.enumerateAttribute(.backgroundColor, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
+                    if value != nil { marked = range; stop.pointee = true }
+                }
+                let local = try XCTUnwrap(marked)
+                XCTAssertEqual((storage.string as NSString).substring(with: local), "fals")
+                if !indexed { XCTAssertEqual(local, result) }
+                let manager = try XCTUnwrap(text.textLayoutManager)
+                let content = try XCTUnwrap(manager.textContentManager)
+                let location = try XCTUnwrap(content.location(content.documentRange.location, offsetBy: local.location))
+                let end = try XCTUnwrap(content.location(location, offsetBy: local.length))
+                let range = try XCTUnwrap(NSTextRange(location: location, end: end))
+                let viewport = try XCTUnwrap(manager.textViewportLayoutController.viewportRange)
+                var matchRect: CGRect?
+                manager.enumerateTextSegments(in: range, type: .standard) { _, box, _, _ in
+                    matchRect = box.offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
+                    return false
+                }
+                let matchBounds = try XCTUnwrap(matchRect)
+                let visible = text.visibleRect
+                XCTAssertTrue(visible.intersects(matchBounds), "The matching glyphs must be in the visible area: \(visible) vs \(matchBounds)")
+                var coveredHeight: CGFloat = 0
+                manager.enumerateTextLayoutFragments(from: viewport.location) { fragment in
+                    let frame = fragment.layoutFragmentFrame.offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
+                    if frame.minY >= visible.maxY { return false }
+                    if fragment.state == .layoutAvailable {
+                        coveredHeight += max(0, min(frame.maxY, visible.maxY) - max(frame.minY, visible.minY))
+                    }
+                    return true
+                }
+                XCTAssertGreaterThan(coveredHeight, visible.height * 0.75,
+                                     "Laid-out rows must cover the visible area, not just the match")
+            }
+
+            field.stringValue = "fals"
+            view.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+            try await waitForSearch { next.isEnabled }
+            try checkViewport(matches)
+            for (button, result, opposite) in [(next, middle, previous), (next, last, previous),
+                                               (previous, middle, next), (previous, matches, next)] {
+                try await waitForSearch { button.isEnabled }
+                edits.ranges.removeAll()
+                button.performClick(nil)
+                if !indexed {
+                    XCTAssertFalse(edits.ranges.isEmpty)
+                    XCTAssertLessThan(edits.ranges.map(\.length).max() ?? 0, 4_096,
+                                      "Moving the search mark must not invalidate the span between distant matches")
+                }
+                try checkViewport(result)
+                try await waitForSearch { opposite.isEnabled }
+                window.displayIfNeeded()
+                if !indexed { try await Task.sleep(for: .milliseconds(350)) }
+                try checkViewport(result)
+            }
+            if !indexed {
+                NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
+                let clip = scroll.contentView
+                clip.scroll(to: NSPoint(x: 0, y: 0))
+                scroll.reflectScrolledClipView(clip)
+                try await Task.sleep(for: .milliseconds(350))
+                XCTAssertEqual(clip.bounds.minY, 0, accuracy: 1, "A manual scroll must cancel pending search alignment")
+            }
+        }
+    }
+
+    @MainActor
+    func testSecondSearchJumpKeepsViewportLaidOutAfterSyntaxRepaint() async throws {
+        let frame = NSRect(x: 0, y: 0, width: 900, height: 650)
+        let view = CodePreviewView(frame: frame)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = NSView() }
+        let field = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        let next = try XCTUnwrap(descendants(of: NSButton.self, in: view).first { $0.identifier?.rawValue == "nextSearchMatch" })
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first { $0.identifier?.rawValue == "previewSourceText" })
+        let hits: Set<Int> = [31, 82, 234, 235, 237]
+        let rows = (1...851).map { row in
+            let label = row == 73 ? String(repeating: "w", count: 182) : "sample-\(row)"
+            let enabled = hits.contains(row) ? "false" : "true"
+            return "  {\"name\":\"\(label)\",\"enabled\":\(enabled)}" + (row == 851 ? "" : ",")
+        }
+        let source = "[\n" + rows.joined(separator: "\n") + "\n]\n"
+        XCTAssertFalse(TextLayoutPolicy.requiresSoftWrap(source))
+        XCTAssertNil(try LogicalLineIndex.forIndexedPreview(text: source))
+        // Use the ordinary TextKit path, with the same progressive transition
+        // and syntax pass exercised by Finder for a modest .tfstate file.
+        let prefix = String(decoding: source.utf8.prefix(16_384), as: UTF8.self)
+        view.displayPlainText(prefix, requiresSoftWrap: false)
+        view.finishLoadingText(source, source: source, wraps: false, index: nil, notice: nil, preservingPrefix: true)
+        view.setSearchSource(source, complete: true)
+        let initial = try HighlightPipeline.initialBatch(text: source, language: .json)
+        view.startViewportHighlighting(ViewportHighlightSession(text: source, language: .json, initial: initial),
+                                       initial: initial?.batch)
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        field.stringValue = "fals"
+        view.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        var target = try XCTUnwrap(try PreviewTextSearch.first(in: source, query: "fals", startingAt: 0))
+        try await waitForSearch { next.isEnabled }
+        for _ in 0..<2 {
+            target = try XCTUnwrap(try PreviewTextSearch.neighbors(in: source, query: "fals", around: target).next)
+            next.performClick(nil)
+            try await waitForSearch { next.isEnabled }
+            try await Task.sleep(for: .milliseconds(260))
+        }
+        XCTAssertEqual(view.searchMatch, target)
+        let manager = try XCTUnwrap(text.textLayoutManager)
+        let viewport = try XCTUnwrap(manager.textViewportLayoutController.viewportRange)
+        let visible = text.visibleRect.offsetBy(dx: -text.textContainerOrigin.x, dy: -text.textContainerOrigin.y)
+        var end = visible.minY
+        var gap = false
+        manager.enumerateTextLayoutFragments(from: viewport.location) { fragment in
+            guard fragment.rangeInElement.location.compare(viewport.endLocation) != .orderedDescending else { return false }
+            guard fragment.state == .layoutAvailable else { return true }
+            let rect = fragment.layoutFragmentFrame
+            if rect.maxY <= visible.minY { return true }
+            if rect.minY > end + 2 { gap = true; return false }
+            end = max(end, rect.maxY)
+            return end < visible.maxY - 2
+        }
+        XCTAssertFalse(gap, "No missing band is allowed in the visible text")
+        XCTAssertGreaterThanOrEqual(end, visible.maxY - 2, "Deferred syntax paint must leave the entire viewport laid out")
     }
 
     func testBundleRegistrationDoesNotClaimMarkdown() throws {
@@ -1133,7 +1641,7 @@ final class LanguageAndDecoderTests: XCTestCase {
         window.orderFront(nil)
         defer { window.orderOut(nil); window.contentView = NSView() }
         let scroll = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
-        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first)
+        let text = try XCTUnwrap(descendants(of: NSTextView.self, in: view).first { $0.identifier?.rawValue == "previewSourceText" })
         var callbacks = 0
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             preview.preparePreviewOfFile(at: url) { error in

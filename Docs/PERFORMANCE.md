@@ -1,5 +1,17 @@
 # Performance
 
+## Find in preview
+
+Search shares the already-decoded document, runs literal lookups off the UI thread, and does not retain an array of all matches. On eligible indexed files, jumping to a match lays out the same small window as a scrollbar jump. A match in a giant wrapped line still needs TextKit geometry; the standalone startup benchmark results below are not search timings.
+
+The XCTest suite covers Command-F routing, keyboard events in the search panel, prefix-to-full loading, distant jumps without materializing the indexed file, and centering in a wrapped line. The tests run in an AppKit process; Finder's key routing must be checked separately with Finder in the foreground. Verify both clicking the toolbar field and opening search with Command-F, then enter characters with the keyboard. Setting a field value through Accessibility checks the search engine, but not keyboard focus.
+
+Focus regressions cover release on switching apps, selecting a different Finder window, moving the host window, clicking the source, and clearing. They also check that the on-screen match buttons work after focus is released and that source keys are not intercepted. For host-level checks in Finder, clear with × and press Down to select another file, click a different Finder item without closing Quick Look, and drag the preview by its title bar after returning from another app. Automated AppKit tests inject the host-window transition; they do not prove Finder delivers an actual cross-process mouse/keyboard event.
+
+The search-jump regression alternates forward and backward between distant matches in indexed and wrapped Terraform state fixtures. It checks that the match and surrounding rows are laid out on the landing viewport, and checks native storage edits so that moving a search mark cannot invalidate the entire span between matches.
+
+A separate regression exercises two successive search jumps in a synthetic, non-wrapping state document and checks that the visible rows remain continuously laid out after the deferred syntax paint. For the Finder-hosted regression check, inspect the displayed frame after the second jump before any wheel or trackpad input; checking only the source string or scroll position misses the blank-window failure.
+
 ## Progressive startup and indexed scrolling (1.5.0)
 
 Same Apple Silicon Mac, macOS 27.2.1, and test fixtures in both versions. These are medians of three processes per version in a standalone AppKit window, with line numbers off. They are not timings from pressing Space in Finder. Each scroll statistic is first computed per run, then summarized across runs.

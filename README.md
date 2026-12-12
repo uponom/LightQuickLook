@@ -74,9 +74,13 @@ The **Light**, **Dark**, and **Auto** buttons control the preview theme. **Auto*
 
 Change the font size with `−` and `+`, `⌘−` and `⌘+`, or Control-scroll. The default is 13 pt and the supported range is 8–32 pt.
 
+To find text, press **⌘F** in the floating Quick Look window or click **Find in preview**. Search is literal and case-insensitive. The preview marks the current match and scrolls it into view, aiming for the middle of the window. With the search field active, **↑** and **↓** navigate results. After selecting text or returning from another app, use the on-screen arrows or reopen the search field with **⌘F**. The preview does not take keyboard focus back automatically. Click **×** or press **Esc** in the search editor to clear the query and close the editor. To start a new search, click the field or press **⌘F** again. The query is not saved between previews.
+
+The destination text is laid out when you jump to a match; syntax colors can finish separately without holding up the jump. If that color update invalidates visible text fragments, the preview rebuilds the visible area without requiring another scroll.
+
 Click **#** to show or hide line numbers. They are off by default, count logical source lines rather than visual wraps, and are not included in copied text. If a long line starts above the viewport, its number appears once next to its visible continuation. The gray numbers and vertical divider appear only when enabled; otherwise the text uses the full preview width. Syntax highlighting follows the visible area as you scroll, within the part of the file loaded for preview.
 
-Large files can show the beginning before the rest has loaded or been highlighted. Once loading finishes, eligible large files with short ASCII lines support direct scrollbar jumps without laying out every intervening line. A giant wrapped line (for example, minified JSON) can still briefly pause after the first screen appears. Find and Select All work on the full loaded preview, up to the byte limit; on indexed files they switch to the full native text view and can take longer.
+Large files can show the beginning before the rest has loaded or been highlighted. Once loading finishes, eligible large files with short ASCII lines support direct scrollbar and search jumps without laying out every intervening line. A giant wrapped line (for example, minified JSON) can still briefly pause after the first screen appears. Search covers only the original source loaded for preview (up to 8 MiB), not the truncation notice, and accepts queries of at most 1,024 UTF-16 code units. Select All switches indexed files to the full native text view and can take longer.
 
 Hover over `?` in the preview toolbar to see the running extension's version, author, and GitHub URL. Click the URL to copy it to the clipboard, or move away to dismiss the card. The main LightQuickLook app can also open the repository in your browser.
 

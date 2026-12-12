@@ -130,6 +130,13 @@ private final class FontZoomScrollView: NSScrollView {
 private final class FontZoomTextView: NSTextView {
     var keyEquivalentHandler: ((NSEvent) -> Bool)?
     var needsWholeDocument: (() -> Void)?
+    var findAction: ((Int) -> Void)?
+    var willSelectSourceText: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        willSelectSourceText?()
+        super.mouseDown(with: event)
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if keyEquivalentHandler?(event) == true { return true }
@@ -142,8 +149,65 @@ private final class FontZoomTextView: NSTextView {
     }
 
     override func performTextFinderAction(_ sender: Any?) {
-        needsWholeDocument?()
-        super.performTextFinderAction(sender)
+        findAction?((sender as? NSMenuItem)?.tag ?? NSTextFinder.Action.showFindInterface.rawValue)
+    }
+}
+
+@MainActor
+private final class PreviewToolbarSearchField: NSSearchField {
+    var usesHostedSearch: (() -> Bool)?
+    var activateHostedSearch: (() -> Bool)?
+    var clearHostedSearch: (() -> Void)?
+
+    private func hitsCancelButton(_ point: NSPoint) -> Bool {
+        guard !stringValue.isEmpty, let cell = cell as? NSSearchFieldCell else { return false }
+        return cell.cancelButtonRect(forBounds: bounds).contains(point)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        if NSApp.currentEvent?.type == .leftMouseDown, usesHostedSearch?() == true { return self }
+        return hit
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Hosted hit testing routes clicks through this view, including the
+        // cancel button. Do not treat the cancel button as "open search".
+        if usesHostedSearch?() == true, hitsCancelButton(convert(event.locationInWindow, from: nil)) {
+            clearHostedSearch?()
+            return
+        }
+        if activateHostedSearch?() != true { super.mouseDown(with: event) }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        activateHostedSearch?() == true || super.accessibilityPerformPress()
+    }
+}
+
+@MainActor
+private final class PreviewSearchPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    var handleKeyDown: ((NSEvent) -> Bool)?
+    var didResignKey: (() -> Void)?
+
+    override func resignKey() {
+        super.resignKey()
+        // Let the click that moved focus finish. Never reacquire it here.
+        Task { @MainActor [weak self] in
+            guard let self, self.isVisible, !self.isKeyWindow else { return }
+            self.didResignKey?()
+        }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, handleKeyDown?(event) == true { return }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, handleKeyDown?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
     }
 }
 
@@ -184,7 +248,11 @@ final class LineNumberGutter: NSView {
 }
 
 @MainActor
-final class CodePreviewView: NSView {
+final class CodePreviewView: NSView, NSSearchFieldDelegate {
+    struct FinderPreviewTarget {
+        let windowID: CGWindowID
+        let frame: CGRect
+    }
     static let defaultFontSize: CGFloat = 13
     static let minimumFontSize: CGFloat = 8
     static let maximumFontSize: CGFloat = 32
@@ -200,6 +268,27 @@ final class CodePreviewView: NSView {
     private static let preciseScrollStep: CGFloat = 8
     private let userDefaults: UserDefaults
     private let controlsBar = NSView()
+    private let searchField = PreviewToolbarSearchField()
+    private var finderSearchTarget: FinderPreviewTarget?
+    private var finderSearchPanel: PreviewSearchPanel?
+    private var finderSearchField: NSSearchField?
+    // The host window is external to this process. Inject its identity in
+    // AppKit regression tests rather than making them depend on live Finder.
+    var finderPreviewTargetProvider: (() -> FinderPreviewTarget?)?
+    private let previousMatchButton = NSButton(title: "↑", target: nil, action: nil)
+    private let nextMatchButton = NSButton(title: "↓", target: nil, action: nil)
+    private var editorPreviousMatchButton: NSButton?
+    private var editorNextMatchButton: NSButton?
+    private let searchStatus = NSTextField(labelWithString: "")
+    private var searchSource: String?
+    private var searchSourceComplete = false
+    private var searchQuery = ""
+    private var searchAnchor = 0
+    private var searchTask: Task<Void, Never>?
+    private var searchRevealTask: Task<Void, Never>?
+    private var searchNeighbors: PreviewTextSearch.Neighbors?
+    private(set) var searchMatch: NSRange?
+    private var paintedSearchMatch: NSRange?
     private let separator = NSBox()
     private let scrollView = FontZoomScrollView()
     // Construct the text system explicitly with NSTextLayoutManager. Using the
@@ -269,7 +358,9 @@ final class CodePreviewView: NSView {
     private var acceptsSystemHotKeys = false
     private var wantsSystemHotKeys = false
     private var finderPanelWatch: Task<Void, Never>?
+    private var finderActivationWatch: Task<Void, Never>?
     private var isHostedPreviewVisible = false
+    private var registeredFinderSearchShortcut = false
     private let keyDownMonitor = EventMonitorToken()
     private var windowActivationObservers: [NSObjectProtocol] = []
     private lazy var systemHotKeyMonitor = FontSizeHotKeyMonitor { [weak self] action in
@@ -279,6 +370,8 @@ final class CodePreviewView: NSView {
             self.adjustFontSize(by: -1)
         case .increase:
             self.adjustFontSize(by: 1)
+        case .find:
+            self.focusSearch()
         }
     }
 
@@ -390,7 +483,7 @@ final class CodePreviewView: NSView {
         controls.orientation = .horizontal
         controls.alignment = .centerY
         controls.spacing = 12
-        controlsBar.addSubview(controls)
+        configureSearchControls(before: controls)
 
         separator.translatesAutoresizingMaskIntoConstraints = false
         separator.boxType = .separator
@@ -443,10 +536,21 @@ final class CodePreviewView: NSView {
 
         textView.isEditable = false
         textView.isSelectable = true
+        textView.identifier = NSUserInterfaceItemIdentifier("previewSourceText")
         textView.needsWholeDocument = { [weak self] in self?.materializeIndexedDocument() }
+        textView.willSelectSourceText = { [weak self] in self?.releaseFinderSearchFocus() }
         textView.isRichText = false
         textView.allowsUndo = false
-        textView.usesFindBar = true
+        textView.findAction = { [weak self] action in
+            guard let self else { return }
+            switch NSTextFinder.Action(rawValue: action) {
+            case .nextMatch: self.goToNextMatch(nil)
+            case .previousMatch: self.goToPreviousMatch(nil)
+            case .hideFindInterface: self.dismissSearchEditing()
+            case .showFindInterface: self.focusSearch()
+            default: break
+            }
+        }
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
@@ -470,15 +574,86 @@ final class CodePreviewView: NSView {
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(clipBoundsChanged),
                                                name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelSearchReveal),
+                                               name: NSScrollView.didLiveScrollNotification, object: scrollView)
         scrollView.controlScrollHandler = { [weak self] event in
             self?.handleControlScroll(event)
         }
         textView.keyEquivalentHandler = { [weak self] event in
-            self?.handleFontSizeKeyEquivalent(event) ?? false
+            self?.handlePreviewKeyEquivalent(event) ?? false
         }
         updateFontButtonState()
         updateThemeButtonState()
         applyCurrentTheme()
+    }
+
+    private func configureSearchControls(before controls: NSStackView) {
+        searchField.identifier = NSUserInterfaceItemIdentifier("previewSearch")
+        configureSearchField(searchField)
+        searchField.toolTip = "Find in preview (⌘F)"
+        searchField.usesHostedSearch = { [weak self] in self?.isForegroundFinderPanel() ?? false }
+        searchField.activateHostedSearch = { [weak self] in self?.showFinderSearchIfNeeded() ?? false }
+        searchField.clearHostedSearch = { [weak self] in self?.clearSearchFromControl(nil) }
+        searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        configureMatchButton(previousMatchButton, previous: true, inEditor: false)
+        configureMatchButton(nextMatchButton, previous: false, inEditor: false)
+        searchStatus.identifier = NSUserInterfaceItemIdentifier("previewSearchStatus")
+        searchStatus.textColor = .secondaryLabelColor
+        searchStatus.font = .systemFont(ofSize: 11)
+        searchStatus.lineBreakMode = .byTruncatingTail
+        searchStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let search = NSStackView(views: [searchField, previousMatchButton, nextMatchButton])
+        search.spacing = 4
+        search.alignment = .centerY
+        search.translatesAutoresizingMaskIntoConstraints = false
+        searchStatus.translatesAutoresizingMaskIntoConstraints = false
+        controlsBar.addSubview(search)
+        controlsBar.addSubview(searchStatus)
+        controlsBar.addSubview(controls)
+        let desiredWidth = searchField.widthAnchor.constraint(equalToConstant: 205)
+        desiredWidth.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            desiredWidth,
+            search.leadingAnchor.constraint(equalTo: controlsBar.leadingAnchor, constant: 12),
+            search.centerYAnchor.constraint(equalTo: controlsBar.centerYAnchor),
+            previousMatchButton.widthAnchor.constraint(equalToConstant: 25),
+            nextMatchButton.widthAnchor.constraint(equalToConstant: 25),
+            search.trailingAnchor.constraint(lessThanOrEqualTo: controls.leadingAnchor, constant: -8),
+            searchStatus.leadingAnchor.constraint(equalTo: search.trailingAnchor, constant: 8),
+            searchStatus.trailingAnchor.constraint(lessThanOrEqualTo: controls.leadingAnchor, constant: -4),
+            searchStatus.centerYAnchor.constraint(equalTo: search.centerYAnchor)
+        ])
+        updateSearchControls()
+    }
+
+    private func configureSearchField(_ field: NSSearchField) {
+        field.setAccessibilityLabel("Find in preview")
+        field.placeholderString = "Find in preview"
+        field.isEditable = true
+        field.isSelectable = true
+        field.sendsSearchStringImmediately = true
+        field.recentsAutosaveName = nil
+        field.maximumRecents = 0
+        field.delegate = self
+        field.target = self
+        field.action = #selector(searchFieldAction(_:))
+        if let cell = field.cell as? NSSearchFieldCell {
+            cell.cancelButtonCell?.target = self
+            cell.cancelButtonCell?.action = #selector(clearSearchFromControl(_:))
+        }
+    }
+
+    private func configureMatchButton(_ button: NSButton, previous: Bool, inEditor: Bool) {
+        let label = previous ? "Previous match" : "Next match"
+        let key = previous ? "↑" : "↓"
+        let suffix = previous ? "previousSearchMatch" : "nextSearchMatch"
+        configureThemeButton(button, identifier: inEditor ? "editor-\(suffix)" : suffix,
+                             accessibilityLabel: label,
+                             toolTip: "\(label) (\(key) while the search field is active)",
+                             action: previous ? #selector(goToPreviousMatch(_:)) : #selector(goToNextMatch(_:)))
+        button.setButtonType(.momentaryPushIn)
+        button.refusesFirstResponder = true
     }
 
     private func configureAboutCard() {
@@ -681,13 +856,24 @@ final class CodePreviewView: NSView {
 
     func setHostedPreviewVisible(_ visible: Bool) {
         isHostedPreviewVisible = visible
+        if !visible { releaseFinderSearchFocus() }
         finderPanelWatch?.cancel()
         finderPanelWatch = nil
+        finderActivationWatch?.cancel()
+        finderActivationWatch = nil
         refreshSystemHotKeyRegistration()
         guard visible else { return }
 
+        let workspace = NSWorkspace.shared
+        finderActivationWatch = Task { [weak self] in
+            for await _ in workspace.notificationCenter.notifications(named: NSWorkspace.didActivateApplicationNotification) {
+                guard !Task.isCancelled, let self else { return }
+                self.refreshSystemHotKeyRegistration()
+            }
+        }
         // Finder owns the floating panel; key-window notifications in the
-        // extension process cannot tell us when that panel has focus.
+        // extension process cannot tell us when it moves, or when another
+        // Finder window comes forward without an application switch.
         finderPanelWatch = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(200)) }
@@ -699,22 +885,36 @@ final class CodePreviewView: NSView {
     }
 
     private func refreshSystemHotKeyRegistration() {
-        let shouldRegister = acceptsSystemHotKeys || isForegroundFinderPanel()
-        guard shouldRegister != wantsSystemHotKeys else { return }
-        wantsSystemHotKeys = shouldRegister
-        if shouldRegister {
+        let target = foregroundFinderPreview()
+        synchronizeFinderSearch(with: target)
+        let shouldRegister = acceptsSystemHotKeys || target != nil
+        if shouldRegister, !wantsSystemHotKeys || !systemHotKeyMonitor.isRunning {
             systemHotKeyMonitor.start()
-        } else {
+        } else if !shouldRegister, wantsSystemHotKeys {
             systemHotKeyMonitor.stop()
+            registeredFinderSearchShortcut = false
+        }
+        wantsSystemHotKeys = shouldRegister
+        // Do not register Command-F for an inline Finder preview or unrelated
+        // app. A local AppKit host already has its regular key equivalent.
+        let wantsFinderSearch = target != nil && systemHotKeyMonitor.isRunning
+        if wantsFinderSearch != registeredFinderSearchShortcut {
+            let success = systemHotKeyMonitor.setFindEnabled(wantsFinderSearch)
+            registeredFinderSearchShortcut = wantsFinderSearch && success
         }
     }
 
     private func isForegroundFinderPanel() -> Bool {
+        foregroundFinderPreview() != nil
+    }
+
+    private func foregroundFinderPreview() -> FinderPreviewTarget? {
+        if let finderPreviewTargetProvider { return finderPreviewTargetProvider() }
         guard isHostedPreviewVisible, window != nil, !isHiddenOrHasHiddenAncestor,
               let foreground = NSWorkspace.shared.frontmostApplication,
               foreground.bundleIdentifier == "com.apple.finder",
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                  as? [[String: Any]] else { return false }
+                  as? [[String: Any]] else { return nil }
 
         let floatingLevel = Int(CGWindowLevelForKey(.floatingWindow))
         // Entries are front to back. Only consider Finder's document and
@@ -725,9 +925,11 @@ final class CodePreviewView: NSView {
                   let rect = entry[kCGWindowBounds as String] as? [String: Any],
                   let frame = CGRect(dictionaryRepresentation: rect as CFDictionary),
                   frame.width >= 100, frame.height >= 80 else { continue }
-            return Self.matchesFinderPanel(layer: layer, panelSize: frame.size, previewSize: bounds.size)
+            guard let id = entry[kCGWindowNumber as String] as? CGWindowID,
+                  Self.matchesFinderPanel(layer: layer, panelSize: frame.size, previewSize: bounds.size) else { return nil }
+            return FinderPreviewTarget(windowID: id, frame: frame)
         }
-        return false
+        return nil
     }
 
     static func matchesFinderPanel(layer: Int, panelSize: CGSize, previewSize: CGSize) -> Bool {
@@ -759,15 +961,502 @@ final class CodePreviewView: NSView {
     }
 
     func filterMonitoredKeyDown(_ event: NSEvent) -> NSEvent? {
+        if let panel = finderSearchPanel, event.window === panel {
+            return handlePreviewKeyEquivalent(event) ? nil : event
+        }
         guard let window else { return event }
         let belongsToWindow = event.window === window ||
             event.windowNumber == window.windowNumber ||
             (event.windowNumber == 0 && window.isKeyWindow)
         guard belongsToWindow else { return event }
-        return handleFontSizeKeyEquivalent(event) ? nil : event
+        if isEditingSearch, handleSearchNavigationKey(event, field: searchField) { return nil }
+        return handlePreviewKeyEquivalent(event) ? nil : event
+    }
+
+    private var isEditingSearch: Bool {
+        guard let editor = searchField.currentEditor() else { return false }
+        return window?.firstResponder === editor
+    }
+
+    @discardableResult private func focusSearch() -> Bool {
+        if showFinderSearchIfNeeded() { return true }
+        return focusInlineSearch()
+    }
+
+    private func focusInlineSearch() -> Bool {
+        if isEditingSearch { return true }
+        guard let window else { return false }
+        window.makeFirstResponder(searchField)
+        searchField.selectText(nil)
+        return isEditingSearch
+    }
+
+    private func showFinderSearchIfNeeded() -> Bool {
+        guard let target = foregroundFinderPreview() else { return false }
+        return showFinderSearch(attachedTo: target)
+    }
+
+    func synchronizeFinderSearch(with target: FinderPreviewTarget?) {
+        guard let attached = finderSearchTarget else { return }
+        // The editor never follows a drag or retakes the keyboard when
+        // Finder comes forward. Leave the existing query in the toolbar.
+        if target?.windowID != attached.windowID || target?.frame != attached.frame {
+            releaseFinderSearchFocus()
+        }
+    }
+
+    @discardableResult func showFinderSearch(attachedTo target: FinderPreviewTarget) -> Bool {
+        finderSearchTarget = target
+        if finderSearchPanel == nil {
+            let panel = PreviewSearchPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 346, height: 39),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+            )
+            panel.title = "Find in LightQuickLook"
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.level = .popUpMenu
+            panel.hasShadow = true
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.didResignKey = { [weak self] in self?.releaseFinderSearchFocus() }
+            let background = NSVisualEffectView()
+            background.material = .popover
+            background.state = .active
+            background.wantsLayer = true
+            background.layer?.cornerRadius = 9
+            background.layer?.masksToBounds = true
+            let field = NSSearchField()
+            configureSearchField(field)
+            field.identifier = NSUserInterfaceItemIdentifier("finderPreviewSearchEditor")
+            let previous = NSButton(title: "↑", target: nil, action: nil)
+            let next = NSButton(title: "↓", target: nil, action: nil)
+            configureMatchButton(previous, previous: true, inEditor: true)
+            configureMatchButton(next, previous: false, inEditor: true)
+            let controls = NSStackView(views: [field, previous, next])
+            controls.alignment = .centerY
+            controls.spacing = 4
+            controls.translatesAutoresizingMaskIntoConstraints = false
+            background.addSubview(controls)
+            NSLayoutConstraint.activate([
+                controls.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 8),
+                controls.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -8),
+                controls.centerYAnchor.constraint(equalTo: background.centerYAnchor),
+                previous.widthAnchor.constraint(equalToConstant: 25),
+                next.widthAnchor.constraint(equalToConstant: 25)
+            ])
+            panel.contentView = background
+            panel.initialFirstResponder = field
+            panel.handleKeyDown = { [weak self, weak panel, weak field] event in
+                guard let self, let panel, let field, panel.isVisible,
+                      let editor = field.currentEditor(), panel.firstResponder === editor else { return false }
+                return self.handleSearchNavigationKey(event, field: field)
+            }
+            finderSearchPanel = panel
+            finderSearchField = field
+            editorPreviousMatchButton = previous
+            editorNextMatchButton = next
+            updateSearchControls()
+        }
+        guard let panel = finderSearchPanel, let field = finderSearchField else { return false }
+        let origin = finderSearchPanelOrigin(target.frame)
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        if !panel.isVisible || !panel.isKeyWindow {
+            if field.stringValue != searchQuery { field.stringValue = searchQuery }
+            panel.appearance = appearance
+            panel.makeKeyAndOrderFront(nil)
+            PreviewPerformance.event("FinderSearchPanelOpened")
+        }
+        if field.currentEditor() == nil || panel.firstResponder !== field.currentEditor() {
+            field.selectText(nil)
+        }
+        return true
+    }
+
+    private func finderSearchPanelOrigin(_ finderFrame: CGRect) -> NSPoint {
+        // Window Services measures down from the primary display's top;
+        // AppKit screens use the same x axis but measure up from the bottom.
+        let top = (NSScreen.screens.first?.frame.maxY ?? 0) - finderFrame.minY
+        return NSPoint(x: finderFrame.minX + 12, y: top - 109)
+    }
+
+    func releaseFinderSearchFocus() {
+        finderSearchTarget = nil
+        guard let panel = finderSearchPanel, panel.isVisible else { return }
+        panel.orderOut(nil)
+    }
+
+    private func dismissSearchEditing() {
+        clearSearch()
+        releaseFinderSearchFocus()
+        if isEditingSearch { window?.makeFirstResponder(textView) }
+    }
+
+    @objc private func clearSearchFromControl(_ sender: Any?) {
+        dismissSearchEditing()
+    }
+
+    private func clearSearch() {
+        for field in [searchField, finderSearchField].compactMap({ $0 }) {
+            if let editor = field.currentEditor() as? NSTextView {
+                if editor.hasMarkedText() { editor.unmarkText() }
+                editor.string = ""
+            }
+            field.stringValue = ""
+        }
+        changeSearchQuery("")
+    }
+
+    @objc private func searchFieldAction(_ field: NSSearchField) {
+        // AppKit can clear the cell and send the control action without
+        // posting a field-editor change, notably through Accessibility.
+        if field.stringValue.isEmpty, field.currentEditor()?.string.isEmpty != false {
+            clearSearchFromControl(field)
+        }
+    }
+
+    private func handleSearchNavigationKey(_ event: NSEvent, field: NSSearchField) -> Bool {
+        let excluded: NSEvent.ModifierFlags = [.shift, .control, .option, .command]
+        guard !searchQuery.isEmpty, event.modifierFlags.intersection(excluded).isEmpty,
+              (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
+        switch event.charactersIgnoringModifiers {
+        case "\u{F700}": goToPreviousMatch(nil)
+        case "\u{F701}": goToNextMatch(nil)
+        default: return false
+        }
+        return true
+    }
+
+    func controlTextDidBeginEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSSearchField,
+              field === searchField || field === finderSearchField,
+              let editor = field.currentEditor() as? NSTextView else { return }
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSSearchField,
+              field === searchField || field === finderSearchField else { return }
+        let editor = field.currentEditor() as? NSTextView
+        guard editor?.hasMarkedText() != true else { return }
+        let query = editor?.string ?? field.stringValue
+        if field === finderSearchField { searchField.stringValue = query }
+        changeSearchQuery(query)
+    }
+
+    func control(_ control: NSControl, textView fieldEditor: NSTextView, doCommandBy command: Selector) -> Bool {
+        guard control === searchField || control === finderSearchField, !fieldEditor.hasMarkedText() else { return false }
+        switch command {
+        case #selector(NSResponder.moveUp(_:)) where !searchQuery.isEmpty: goToPreviousMatch(nil)
+        case #selector(NSResponder.moveDown(_:)) where !searchQuery.isEmpty,
+             #selector(NSResponder.insertNewline(_:)) where !searchQuery.isEmpty:
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                goToPreviousMatch(nil)
+            } else {
+                goToNextMatch(nil)
+            }
+        case #selector(NSResponder.cancelOperation(_:)): dismissSearchEditing()
+        default: return false
+        }
+        return true
+    }
+
+    func setSearchSource(_ source: String, complete: Bool) {
+        searchSource = source
+        searchSourceComplete = complete
+        if !searchQuery.isEmpty { scheduleSearch(startingAt: searchMatch?.location ?? searchAnchor, delay: .zero) }
+    }
+
+    func endSearch() {
+        cancelSearchReveal()
+        releaseFinderSearchFocus()
+        if isEditingSearch { window?.makeFirstResponder(textView) }
+        searchSource = nil
+        searchSourceComplete = false
+        searchAnchor = 0
+        clearSearch()
+    }
+
+    private func changeSearchQuery(_ query: String) {
+        guard query != searchQuery else { return }
+        cancelSearchReveal()
+        if searchQuery.isEmpty { searchAnchor = searchOffsetAtTop() }
+        searchQuery = query
+        searchMatch = nil
+        paintSearchMatch()
+        scheduleSearch(startingAt: searchAnchor, delay: .milliseconds(90))
+    }
+
+    private func searchOffsetAtTop() -> Int {
+        let clip = scrollView.contentView.bounds
+        if let indexedDocument {
+            let row = Int(max(0, clip.minY - textView.textContainerInset.height) / indexedRowHeight)
+            return indexedDocument.index.offset(ofLine: min(row + 1, indexedDocument.index.count))
+        }
+        let visible = textView.visibleRect
+        let origin = textView.textContainerOrigin
+        guard visible.minY > origin.y, !visible.isEmpty else { return 0 }
+        return textView.characterIndexForInsertion(at: NSPoint(x: max(origin.x, visible.minX), y: visible.minY))
+    }
+
+    private func scheduleSearch(startingAt offset: Int, delay: Duration) {
+        searchTask?.cancel()
+        searchTask = nil
+        searchNeighbors = nil
+        guard !searchQuery.isEmpty, searchQuery.utf16.count <= PreviewTextSearch.maximumQueryLength,
+              let source = searchSource else { updateSearchControls(); return }
+        let query = searchQuery
+        searchTask = Task { [weak self] in
+            do {
+                if delay > .zero { try await Task.sleep(for: delay) }
+                let match = try await Self.searchOffMain { try PreviewTextSearch.first(in: source, query: query, startingAt: offset) }
+                try Task.checkCancellation()
+                guard self != nil else { return }
+                if let match {
+                    if self?.searchMatch != match {
+                        self?.showSearchMatch(match)
+                    }
+                    let neighbors = try await Self.searchOffMain {
+                        try PreviewTextSearch.neighbors(in: source, query: query, around: match)
+                    }
+                    try Task.checkCancellation()
+                    self?.searchNeighbors = neighbors
+                } else {
+                    self?.searchMatch = nil
+                    self?.paintSearchMatch()
+                }
+                self?.searchTask = nil
+                self?.updateSearchControls()
+            } catch {}
+        }
+        updateSearchControls()
+    }
+
+    nonisolated private static func searchOffMain<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        let worker = Task.detached(priority: .userInitiated, operation: operation)
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+
+    private func updateSearchControls() {
+        previousMatchButton.isEnabled = searchNeighbors?.previous != nil
+        nextMatchButton.isEnabled = searchNeighbors?.next != nil
+        editorPreviousMatchButton?.isEnabled = previousMatchButton.isEnabled
+        editorNextMatchButton?.isEnabled = nextMatchButton.isEnabled
+        if searchQuery.isEmpty || searchMatch != nil {
+            searchStatus.stringValue = ""
+        } else if searchQuery.utf16.count > PreviewTextSearch.maximumQueryLength {
+            searchStatus.stringValue = "Search text too long"
+        } else if searchTask != nil || !searchSourceComplete {
+            searchStatus.stringValue = "Searching…"
+        } else {
+            searchStatus.stringValue = "No matches"
+        }
+    }
+
+    @objc private func goToPreviousMatch(_ sender: NSButton?) {
+        if sender === previousMatchButton { releaseFinderSearchFocus() }
+        goToMatch(searchNeighbors?.previous)
+    }
+    @objc private func goToNextMatch(_ sender: NSButton?) {
+        if sender === nextMatchButton { releaseFinderSearchFocus() }
+        goToMatch(searchNeighbors?.next)
+    }
+
+    private func goToMatch(_ match: NSRange?) {
+        guard let match, let source = searchSource else { return }
+        searchTask?.cancel()
+        searchNeighbors = nil
+        let query = searchQuery
+        showSearchMatch(match)
+        searchTask = Task { [weak self] in
+            do {
+                let neighbors = try await Self.searchOffMain {
+                    try PreviewTextSearch.neighbors(in: source, query: query, around: match)
+                }
+                try Task.checkCancellation()
+                self?.searchNeighbors = neighbors
+                self?.searchTask = nil
+                self?.updateSearchControls()
+            } catch {}
+        }
+        updateSearchControls()
+    }
+
+    private func showSearchMatch(_ match: NSRange) {
+        cancelSearchReveal()
+        searchMatch = match
+        let clip = scrollView.contentView
+        let isIndexed = indexedDocument != nil
+        if let row = indexedDocument?.index.lineNumber(at: match.location) {
+            let y = CGFloat(row - 1) * indexedRowHeight + textView.textContainerInset.height + indexedRowHeight / 2
+            let target = NSPoint(x: clip.bounds.minX, y: y - clip.bounds.height / 2)
+            // Install the new text window before changing the clip origin.
+            // AppKit must not lay out the old window at the distant new offset.
+            updateIndexedWindow(scrollTo: target)
+        }
+        paintSearchMatch()
+        updateSearchControls()
+        guard let manager = textView.textLayoutManager, let content = manager.textContentManager,
+              let local = paintedSearchMatch, let source = textView.textStorage?.mutableString else { return }
+        let anchor = source.rangeOfComposedCharacterSequence(at: local.location)
+        guard let range = textRange(for: anchor, contentManager: content) else { return }
+
+        // Layout the destination first; an off-screen text segment may
+        // otherwise be expressed in estimated coordinates. Only request the
+        // first glyph cluster, not the intervening document or the whole match.
+        manager.ensureLayout(for: range)
+        if !isIndexed {
+            textView.scrollRangeToVisible(anchor)
+        }
+        if let segment = searchSegment(in: range, manager: manager) {
+            alignSearchSegment(segment, centerVertically: !isIndexed)
+        }
+        let viewport = manager.textViewportLayoutController
+        viewport.layoutViewport()
+        // Neighboring fragments can change the estimated origin as they are
+        // laid out. Recheck once, after enumeration and before painting.
+        if let segment = searchSegment(in: range, manager: manager),
+           alignSearchSegment(segment, centerVertically: !isIndexed) {
+            viewport.layoutViewport()
+        }
+        textView.needsDisplay = true
+        scheduleViewportFeatures()
+        if !isIndexed, isSoftWrappingEnabled { reconcileWrappedSearch(match) }
+    }
+
+    @objc private func cancelSearchReveal() {
+        searchRevealTask?.cancel()
+        searchRevealTask = nil
+    }
+
+    private func reconcileWrappedSearch(_ match: NSRange) {
+        // The layout of many long paragraphs can continue changing their
+        // absolute positions after the initial jump. Keep the source anchor
+        // briefly, without fighting scrolling or newer search input.
+        searchRevealTask = Task { [weak self] in
+            for delay in [20, 45, 90, 180] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard !Task.isCancelled, let self, self.searchMatch == match,
+                      self.indexedDocument == nil else { return }
+                self.reconcileWrappedSearchPosition()
+            }
+            self?.searchRevealTask = nil
+        }
+    }
+
+    private func reconcileWrappedSearchPosition() {
+        guard let local = paintedSearchMatch, let source = textView.textStorage?.mutableString,
+              let manager = textView.textLayoutManager, let content = manager.textContentManager else { return }
+        let anchor = source.rangeOfComposedCharacterSequence(at: local.location)
+        guard let range = textRange(for: anchor, contentManager: content) else { return }
+        let viewport = manager.textViewportLayoutController
+        let isLaidOutInViewport = viewport.viewportRange.map {
+            $0.location.compare(range.location) != .orderedDescending &&
+                $0.endLocation.compare(range.endLocation) != .orderedAscending
+        } ?? false
+        if isLaidOutInViewport, let segment = searchSegment(in: range, manager: manager),
+           textView.visibleRect.intersects(segment) { return }
+
+        manager.ensureLayout(for: range)
+        if !isLaidOutInViewport {
+            // Ask TextKit to make this source location the viewport's anchor
+            // when its estimates have led it to lay out a different paragraph.
+            let top = viewport.relocateViewport(to: range.location)
+            if top.isFinite {
+                let clip = scrollView.contentView
+                let origin = NSPoint(x: clip.bounds.minX, y: top + textView.textContainerOrigin.y)
+                clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin)
+                scrollView.reflectScrolledClipView(clip)
+                viewport.layoutViewport()
+            }
+        }
+        if let segment = searchSegment(in: range, manager: manager) {
+            alignSearchSegment(segment, centerVertically: true)
+        }
+        viewport.layoutViewport()
+        if let segment = searchSegment(in: range, manager: manager),
+           alignSearchSegment(segment, centerVertically: true) {
+            viewport.layoutViewport()
+        }
+        textView.needsDisplay = true
+        scheduleViewportFeatures()
+    }
+
+    private func searchSegment(in range: NSTextRange, manager: NSTextLayoutManager) -> NSRect? {
+        var result: NSRect?
+        manager.enumerateTextSegments(in: range, type: .standard) { _, rect, _, _ in
+            // Do not change the clip bounds from inside TextKit's enumeration.
+            if !rect.isEmpty, rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite {
+                let origin = self.textView.textContainerOrigin
+                result = rect.offsetBy(dx: origin.x, dy: origin.y)
+            }
+            return false
+        }
+        // A segment can carry earlier viewport geometry after neighboring
+        // paragraphs are realized. Get the vertical position again directly
+        // from the matching line in its current layout fragment.
+        if let fragment = manager.textLayoutFragment(for: range.location), fragment.state == .layoutAvailable,
+           let line = fragment.textLineFragment(for: range.location, isUpstreamAffinity: false) {
+            let lineY = fragment.layoutFragmentFrame.minY + line.typographicBounds.minY + textView.textContainerOrigin.y
+            if lineY.isFinite, line.typographicBounds.height > 0 {
+                if var rect = result {
+                    rect.origin.y = lineY
+                    rect.size.height = line.typographicBounds.height
+                    result = rect
+                } else {
+                    result = NSRect(x: textView.visibleRect.minX, y: lineY, width: 1, height: line.typographicBounds.height)
+                }
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    private func alignSearchSegment(_ segment: NSRect, centerVertically: Bool) -> Bool {
+        let clip = scrollView.contentView
+        let rect = clip.convert(segment, from: textView)
+        var bounds = clip.bounds
+        if rect.minX < bounds.minX {
+            bounds.origin.x = rect.minX - 8
+        } else if rect.maxX > bounds.maxX {
+            bounds.origin.x = rect.maxX - bounds.width + 8
+        }
+        if centerVertically { bounds.origin.y = rect.midY - bounds.height / 2 }
+        let origin = clip.constrainBoundsRect(bounds).origin
+        guard abs(origin.x - clip.bounds.minX) > 0.5 || abs(origin.y - clip.bounds.minY) > 0.5 else { return false }
+        clip.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clip)
+        return true
+    }
+
+    private func paintSearchMatch(force: Bool = false) {
+        guard let storage = textView.textStorage else { return }
+        let windowRange = NSRange(location: windowOffset, length: storage.length)
+        let local = searchMatch.map { NSIntersectionRange($0, windowRange) }.flatMap { intersection in
+            intersection.length > 0 ? NSRange(location: intersection.location - windowOffset, length: intersection.length) : nil
+        }
+        let prior = paintedSearchMatch
+        paintedSearchMatch = local
+        guard force || prior != local else { return }
+        guard prior != nil || local != nil else { return }
+        let color = activeTheme.background == VSCode2026Theme.dark.background
+            ? NSColor(srgbRed: 0.39, green: 0.29, blue: 0.13, alpha: 1)
+            : NSColor(srgbRed: 1, green: 0.87, blue: 0.50, alpha: 1)
+        if let prior, prior != local, NSMaxRange(prior) <= storage.length {
+            // A single transaction with two disjoint edits makes TextKit
+            // invalidate the entire span between them.
+            editStyleStorage { $0.removeAttribute(.backgroundColor, range: prior) }
+        }
+        if let local {
+            editStyleStorage { $0.addAttribute(.backgroundColor, value: color, range: local) }
+        }
     }
 
     func reset(message: String = "Loading preview…") {
+        endSearch()
         dismissAboutCard()
         displayPlainText(message, requiresSoftWrap: false, numberedSource: "")
         scrollView.contentView.scroll(to: .zero)
@@ -825,6 +1514,8 @@ final class CodePreviewView: NSView {
             string: text,
             attributes: [.font: cachedRegularFont, .foregroundColor: Self.previewPlainColor]
         ))
+        paintedSearchMatch = nil
+        paintSearchMatch()
         firstViewportValidationPending = true
         prepareLineIndexIfNeeded()
     }
@@ -885,6 +1576,7 @@ final class CodePreviewView: NSView {
             scrollView.contentView.scroll(to: origin)
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
+        if index == nil { paintSearchMatch(force: true) }
     }
 
     private var indexedRowHeight: CGFloat {
@@ -903,19 +1595,26 @@ final class CodePreviewView: NSView {
         }
     }
 
-    private func updateIndexedWindow(force: Bool = false, selection: NSRange? = nil) {
+    private func updateIndexedWindow(force: Bool = false, selection: NSRange? = nil, scrollTo target: NSPoint? = nil) {
         guard let doc = indexedDocument, !updatingIndexedSurface else { return }
         updatingIndexedSurface = true
         defer { updatingIndexedSurface = false }
         resizeIndexedSurface()
         let clip = scrollView.contentView
-        let origin = clip.bounds.origin
+        let origin = target.map { clip.constrainBoundsRect(NSRect(origin: $0, size: clip.bounds.size)).origin }
+            ?? clip.bounds.origin
         let rowHeight = indexedRowHeight
         let visibleFirst = min(doc.index.count, max(1, Int(max(0, origin.y - textView.textContainerInset.height) / rowHeight) + 1))
         let visibleLast = min(doc.index.count, visibleFirst + Int(ceil(clip.bounds.height / rowHeight)) + 1)
         guard force || visibleFirst < indexedRows.lowerBound || visibleLast >= indexedRows.upperBound
             || (indexedRows.lowerBound > 1 && visibleFirst - indexedRows.lowerBound < 8)
-            || (indexedRows.upperBound <= doc.index.count && indexedRows.upperBound - visibleLast <= 8) else { return }
+            || (indexedRows.upperBound <= doc.index.count && indexedRows.upperBound - visibleLast <= 8) else {
+            if target != nil {
+                clip.scroll(to: origin)
+                scrollView.reflectScrolledClipView(clip)
+            }
+            return
+        }
         let first = max(1, visibleFirst - 32)
         let end = min(doc.index.count + 1, visibleLast + 33)
         let oldSelection = textView.selectedRange()
@@ -936,6 +1635,8 @@ final class CodePreviewView: NSView {
                                      height: CGFloat(end - first + 2) * rowHeight + 2 * textView.textContainerInset.height))
         textView.setFrameOrigin(NSPoint(x: 0, y: CGFloat(first - 1) * rowHeight))
         textView.textStorage?.setAttributedString(NSAttributedString(string: doc.display.substring(with: range), attributes: attributes))
+        paintedSearchMatch = nil
+        paintSearchMatch()
         noticeHighlight = localBatch(doc.notice)
         if let noticeHighlight { appendHighlightBatch(noticeHighlight); updateStoredNoticeColor() }
         if globalSelection.location >= range.location, NSMaxRange(globalSelection) <= NSMaxRange(range) {
@@ -1118,6 +1819,9 @@ final class CodePreviewView: NSView {
                 if controller.viewportRange == nil ||
                     (attempt == 0 && !controller.viewportBounds.intersects(translated)) {
                     controller.layoutViewport()
+                }
+                if attempt > 0, self.searchMatch != nil, !self.isScrollInMotion {
+                    self.repairVisibleSearchViewport(manager)
                 }
                 // Layout itself can move the clip view and replace this task.
                 guard !Task.isCancelled else { return }
@@ -1339,6 +2043,46 @@ final class CodePreviewView: NSView {
             if let previous { editStyleStorage { self.clearViewportStyles(in: previous, storage: $0) } }
             editStyleStorage { self.applyTokenStyles(in: target, storage: $0) }
         }
+        if searchMatch != nil, !beforePresentation, let manager = textView.textLayoutManager {
+            repairVisibleSearchViewport(manager)
+        }
+    }
+
+    private func repairVisibleSearchViewport(_ manager: NSTextLayoutManager) {
+        let viewport = manager.textViewportLayoutController
+        let visible = textView.visibleRect
+        guard !visible.isEmpty else { return }
+        let origin = textView.textContainerOrigin
+        let bounds = visible.offsetBy(dx: -origin.x, dy: -origin.y)
+        guard !hasVisibleFragmentCoverage(manager, bounds: bounds) else { return }
+
+        // The viewport's range and bounds can still describe the right
+        // destination while its realized fragments were discarded by a text
+        // storage edit. Resolve layout by the current visible rect, not by
+        // the cached text range, and ask AppKit to redraw that region.
+        manager.ensureLayout(for: bounds)
+        viewport.layoutViewport()
+        textView.setNeedsDisplay(visible)
+    }
+
+    private func hasVisibleFragmentCoverage(_ manager: NSTextLayoutManager, bounds: CGRect) -> Bool {
+        guard let viewport = manager.textViewportLayoutController.viewportRange else { return false }
+        let tolerance: CGFloat = 2
+        let start = max(0, bounds.minY)
+        var coveredEnd = start
+        var reachedDocumentEnd = false
+        let documentEnd = manager.documentRange.endLocation
+        manager.enumerateTextLayoutFragments(from: viewport.location) { fragment in
+            guard fragment.rangeInElement.location.compare(viewport.endLocation) != .orderedDescending else { return false }
+            guard fragment.state == .layoutAvailable else { return true }
+            let frame = fragment.layoutFragmentFrame
+            guard frame.maxY >= start - tolerance else { return true }
+            guard frame.minY <= coveredEnd + tolerance else { return false }
+            coveredEnd = max(coveredEnd, frame.maxY)
+            reachedDocumentEnd = fragment.rangeInElement.endLocation.compare(documentEnd) != .orderedAscending
+            return coveredEnd < bounds.maxY - tolerance && !reachedDocumentEnd
+        }
+        return coveredEnd >= bounds.maxY - tolerance || reachedDocumentEnd
     }
 
     private func clearViewportStyles(in range: NSRange, storage: NSTextStorage) {
@@ -1446,8 +2190,15 @@ final class CodePreviewView: NSView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if handleFontSizeKeyEquivalent(event) { return true }
+        if handlePreviewKeyEquivalent(event) { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    private func handlePreviewKeyEquivalent(_ event: NSEvent) -> Bool {
+        if handleFontSizeKeyEquivalent(event) { return true }
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard flags == .command, event.charactersIgnoringModifiers?.lowercased() == "f" else { return false }
+        return focusSearch()
     }
 
     private func handleFontSizeKeyEquivalent(_ event: NSEvent) -> Bool {
@@ -1789,6 +2540,7 @@ final class CodePreviewView: NSView {
         scrollView.backgroundColor = activeTheme.background.nsColor
         controlsBar.wantsLayer = true
         controlsBar.layer?.backgroundColor = activeTheme.background.nsColor.cgColor
+        paintSearchMatch(force: true)
         if viewportSession != nil {
             if let painted = paintedStorageRange {
                 editStyleStorage { self.applyTokenStyles(in: painted, storage: $0) }
@@ -1803,10 +2555,13 @@ final class CodePreviewView: NSView {
     }
 
     deinit {
+        searchRevealTask?.cancel()
+        searchTask?.cancel()
         viewportHighlightTask?.cancel()
         viewportSettleTask?.cancel()
         lineIndexTask?.cancel()
         finderPanelWatch?.cancel()
+        finderActivationWatch?.cancel()
         if let token = keyDownMonitor.value {
             NSEvent.removeMonitor(token)
         }

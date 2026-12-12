@@ -56,6 +56,7 @@ final class PreviewViewController: NSViewController, @preconcurrency QLPreviewin
                     case .prefix(let prefix):
                         guard let view = self?.codeView else { throw CancellationError() }
                         view.displayPlainText(prefix.text, requiresSoftWrap: prefix.requiresSoftWrap)
+                        view.setSearchSource(prefix.text, complete: false)
                         prefixShownAt = .now
                         PreviewPerformance.event("FirstPlainTextInstalled")
                         complete(nil)
@@ -89,6 +90,7 @@ final class PreviewViewController: NSViewController, @preconcurrency QLPreviewin
                         view.finishLoadingText(displayText, source: document.text,
                                                wraps: document.requiresSoftWrap, index: index, notice: notice,
                                                preservingPrefix: prefixShownAt != nil)
+                        view.setSearchSource(document.text, complete: true)
                         PreviewPerformance.event("FullPreviewAvailable")
                         complete(nil)
                         let highlights = try await Self.makeHighlightSession(document.text, document.language)
@@ -135,6 +137,7 @@ final class PreviewViewController: NSViewController, @preconcurrency QLPreviewin
     override func viewWillDisappear() {
         super.viewWillDisappear()
         codeView.setHostedPreviewVisible(false)
+        codeView.endSearch()
         codeView.suspendViewportFeatures()
         previewTask?.cancel()
     }

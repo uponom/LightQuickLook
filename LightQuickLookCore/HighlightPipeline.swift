@@ -208,6 +208,46 @@ public actor ViewportHighlightSession {
 
 /// One bit per UTF-16 offset, with rank checkpoints every 512 code units.
 /// Looking up a visible line never scans its text, even for minified documents.
+public enum PreviewTextSearch {
+    public static let maximumQueryLength = 1_024
+
+    public struct Neighbors: Equatable, Sendable {
+        public let previous: NSRange?
+        public let next: NSRange?
+    }
+
+    /// Search source text, not the current TextKit window or the truncation notice.
+    /// Foundation returns UTF-16 offsets, including when case matching changes length.
+    public static func first(in source: String, query: String, startingAt offset: Int) throws -> NSRange? {
+        let text = source as NSString
+        let start = min(max(0, offset), text.length)
+        if let match = try find(in: text, query: query, lower: start, upper: text.length) {
+            return match
+        }
+        return start > 0 ? try find(in: text, query: query, lower: 0, upper: text.length) : nil
+    }
+
+    public static func neighbors(in source: String, query: String, around match: NSRange) throws -> Neighbors {
+        let text = source as NSString
+        return Neighbors(
+            previous: try find(in: text, query: query, lower: 0, upper: match.location, backwards: true),
+            next: try find(in: text, query: query, lower: NSMaxRange(match), upper: text.length)
+        )
+    }
+
+    private static func find(in text: NSString, query: String, lower: Int, upper: Int,
+                             backwards: Bool = false) throws -> NSRange? {
+        try Task.checkCancellation()
+        guard !query.isEmpty, query.utf16.count <= maximumQueryLength,
+              lower >= 0, upper <= text.length, lower < upper else { return nil }
+        var options: NSString.CompareOptions = [.caseInsensitive, .literal]
+        if backwards { options.insert(.backwards) }
+        let range = text.range(of: query, options: options, range: NSRange(location: lower, length: upper - lower))
+        try Task.checkCancellation()
+        return range.location == NSNotFound ? nil : range
+    }
+}
+
 public struct LogicalLineIndex: Sendable {
     private static let wordStride = 8
     private let length: Int
