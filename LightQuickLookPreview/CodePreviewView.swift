@@ -1251,11 +1251,9 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     }
 
     @objc private func searchFieldAction(_ field: NSSearchField) {
-        // AppKit can clear the cell and send the control action without
-        // posting a field-editor change, notably through Accessibility.
-        if field.stringValue.isEmpty, field.currentEditor()?.string.isEmpty != false {
-            clearSearchFromControl(field)
-        }
+        // The immediate search action also fires when Backspace removes
+        // the last character. Only the explicit cancel action dismisses.
+        updateSearchQuery(from: field)
     }
 
     private func handleSearchNavigationKey(_ event: NSEvent, field: PreviewFindField) -> Bool {
@@ -1287,8 +1285,12 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        guard let field = notification.object as? NSSearchField,
-              field === searchField || field === finderSearchField else { return }
+        guard let field = notification.object as? NSSearchField else { return }
+        updateSearchQuery(from: field)
+    }
+
+    private func updateSearchQuery(from field: NSSearchField) {
+        guard field === searchField || field === finderSearchField else { return }
         let editor = field.currentEditor() as? NSTextView
         guard editor?.hasMarkedText() != true else { return }
         let query = editor?.string ?? field.stringValue

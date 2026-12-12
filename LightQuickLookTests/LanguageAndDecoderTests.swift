@@ -1278,6 +1278,63 @@ final class LanguageAndDecoderTests: XCTestCase {
     }
 
     @MainActor
+    func testFinderBackspaceToEmptyKeepsFocusAndAcceptsAnotherSearch() async throws {
+        let frame = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let view = CodePreviewView(frame: frame)
+        let host = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        host.contentView = view
+        let target = CodePreviewView.FinderPreviewTarget(windowID: 1, frame: frame)
+        view.finderPreviewTargetProvider = { target }
+        defer { view.endSearch(); host.orderOut(nil); host.contentView = NSView() }
+        let source = "alpha first\nzebra second\nzebra third"
+        view.displayPlainText(source, requiresSoftWrap: false)
+        view.setSearchSource(source, complete: true)
+        view.handleFinderSearchShortcut()
+        try await waitForSearch { NSApp.windows.contains { $0.title == "Find in LightQuickLook" && $0.isVisible } }
+        let panel = try XCTUnwrap(NSApp.windows.first { $0.title == "Find in LightQuickLook" && $0.isVisible })
+        let content = try XCTUnwrap(panel.contentView)
+        let field = try XCTUnwrap(descendants(of: PreviewFindField.self, in: content).first)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        let toolbar = try XCTUnwrap(descendants(of: PreviewFindField.self, in: view).first)
+        let hint = try XCTUnwrap(descendants(of: NSTextField.self, in: content)
+            .first { $0.identifier?.rawValue == "finderSearchKeyboardHint" })
+        func sendKey(_ character: String, _ keyCode: Int) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                      timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                                      characters: character, charactersIgnoringModifiers: character,
+                                                      isARepeat: false, keyCode: UInt16(keyCode)))
+            panel.sendEvent(event)
+        }
+        for (character, code) in [("a", kVK_ANSI_A), ("l", kVK_ANSI_L)] {
+            try sendKey(character, code)
+        }
+        try await waitForSearch { view.searchMatch == NSRange(location: 0, length: 2) }
+        XCTAssertFalse(hint.isHidden)
+
+        try sendKey("\u{7f}", kVK_Delete)
+        try sendKey("\u{7f}", kVK_Delete)
+        // A live NSSearchField can send its ordinary action as well as an
+        // edit notification. That action is not the cancel button.
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(field.action), to: field.target, from: field))
+        XCTAssertEqual(editor.string, "")
+        XCTAssertEqual(toolbar.stringValue, "")
+        XCTAssertNil(view.searchMatch)
+        XCTAssertTrue(panel.isVisible, "Deleting the last character must not close Find")
+        XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertTrue(field.showsKeyboardFocusOutline)
+        XCTAssertFalse(try XCTUnwrap(toolbar.focusDecoration).isHidden)
+        XCTAssertTrue(hint.isHidden, "There are no matches to navigate yet")
+
+        for (character, code) in [("z", kVK_ANSI_Z), ("e", kVK_ANSI_E)] {
+            try sendKey(character, code)
+        }
+        XCTAssertEqual(editor.string, "ze")
+        XCTAssertEqual(toolbar.stringValue, "ze")
+        try await waitForSearch { view.searchMatch == (source as NSString).range(of: "ze") }
+        XCTAssertFalse(hint.isHidden)
+    }
+
+    @MainActor
     func testFinderSearchReleasesFocusOnWindowSwitchAndMove() async throws {
         let frame = NSRect(x: 0, y: 0, width: 800, height: 480)
         let view = CodePreviewView(frame: frame)
