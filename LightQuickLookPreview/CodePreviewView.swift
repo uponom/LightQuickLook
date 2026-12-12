@@ -154,7 +154,78 @@ private final class FontZoomTextView: NSTextView {
 }
 
 @MainActor
-private final class PreviewToolbarSearchField: NSSearchField {
+final class PreviewSearchFocusDecoration: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.height / 2
+    }
+
+    func setFocused(_ focused: Bool, appearance: NSAppearance) {
+        if isHidden == focused { isHidden = !focused }
+        guard focused else { return }
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        appearance.performAsCurrentDrawingAppearance {
+            let fill = NSColor.controlAccentColor.withAlphaComponent(dark ? 0.34 : 0.24).cgColor
+            let outline = NSColor.controlAccentColor.cgColor
+            if layer?.backgroundColor != fill { layer?.backgroundColor = fill }
+            if layer?.borderColor != outline { layer?.borderColor = outline }
+        }
+    }
+}
+
+@MainActor
+class PreviewFindField: NSSearchField {
+    private(set) weak var focusDecoration: PreviewSearchFocusDecoration?
+    var ownsSearchKeyboard: (() -> Bool)?
+    var mirrorsHostedEditorFocus = false
+
+    var showsKeyboardFocusOutline: Bool {
+        guard ownsSearchKeyboard?() != false, let window, window.isKeyWindow, window.isVisible,
+              !isHiddenOrHasHiddenAncestor, let editor = currentEditor() else { return false }
+        return window.firstResponder === editor
+    }
+
+    func wrapWithFocusDecoration() -> NSView {
+        let container = NSView()
+        let indicator = PreviewSearchFocusDecoration()
+        indicator.wantsLayer = true
+        indicator.layer?.borderWidth = 2.5
+        indicator.isHidden = true
+        indicator.setAccessibilityElement(false)
+        translatesAutoresizingMaskIntoConstraints = false
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(self)
+        container.addSubview(indicator, positioned: .above, relativeTo: self)
+        NSLayoutConstraint.activate([
+            leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            topAnchor.constraint(equalTo: container.topAnchor),
+            bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            indicator.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 0.5),
+            indicator.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -0.5),
+            indicator.topAnchor.constraint(equalTo: topAnchor, constant: 0.5),
+            indicator.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -0.5)
+        ])
+        focusDecoration = indicator
+        return container
+    }
+
+    func updateFocusAppearance() {
+        focusDecoration?.setFocused(showsKeyboardFocusOutline || mirrorsHostedEditorFocus,
+                                    appearance: effectiveAppearance)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateFocusAppearance()
+    }
+
+}
+
+@MainActor
+private final class PreviewToolbarSearchField: PreviewFindField {
     var usesHostedSearch: (() -> Bool)?
     var activateHostedSearch: (() -> Bool)?
     var clearHostedSearch: (() -> Void)?
@@ -188,14 +259,23 @@ private final class PreviewToolbarSearchField: NSSearchField {
 @MainActor
 private final class PreviewSearchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    var acceptsSearchKeyboard = false
     var handleKeyDown: ((NSEvent) -> Bool)?
     var didResignKey: (() -> Void)?
+    var keyAppearanceChanged: (() -> Void)?
+
+    override func becomeKey() {
+        super.becomeKey()
+        keyAppearanceChanged?()
+    }
 
     override func resignKey() {
+        acceptsSearchKeyboard = false
         super.resignKey()
+        keyAppearanceChanged?()
         // Let the click that moved focus finish. Never reacquire it here.
         Task { @MainActor [weak self] in
-            guard let self, self.isVisible, !self.isKeyWindow else { return }
+            guard let self, self.isVisible, !self.acceptsSearchKeyboard else { return }
             self.didResignKey?()
         }
     }
@@ -271,7 +351,8 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     private let searchField = PreviewToolbarSearchField()
     private var finderSearchTarget: FinderPreviewTarget?
     private var finderSearchPanel: PreviewSearchPanel?
-    private var finderSearchField: NSSearchField?
+    private var finderSearchField: PreviewFindField?
+    private var finderSearchKeyboardHint: NSTextField?
     // The host window is external to this process. Inject its identity in
     // AppKit regression tests rather than making them depend on live Finder.
     var finderPreviewTargetProvider: (() -> FinderPreviewTarget?)?
@@ -307,9 +388,8 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     private var updatingIndexedSurface = false
     private let decreaseFontButton = NSButton(title: "−", target: nil, action: nil)
     private let increaseFontButton = NSButton(title: "+", target: nil, action: nil)
-    private let automaticThemeButton = NSButton(title: "Auto", target: nil, action: nil)
-    private let lightThemeButton = NSButton(title: "Light", target: nil, action: nil)
-    private let darkThemeButton = NSButton(title: "Dark", target: nil, action: nil)
+    private let themeControl = NSSegmentedControl()
+    private static let themeSegments: [PreviewThemePreference] = [.light, .dark, .automatic]
     private let lineNumbersButton = NSButton(title: "#", target: nil, action: nil)
     private let lineGutter = LineNumberGutter()
     private lazy var lineGutterWidth = lineGutter.widthAnchor.constraint(equalToConstant: 0)
@@ -356,22 +436,24 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     private(set) var viewportRenderingRefreshCount = 0
     private var isApplyingTheme = false
     private var acceptsSystemHotKeys = false
-    private var wantsSystemHotKeys = false
     private var finderPanelWatch: Task<Void, Never>?
     private var finderActivationWatch: Task<Void, Never>?
     private var isHostedPreviewVisible = false
-    private var registeredFinderSearchShortcut = false
     private let keyDownMonitor = EventMonitorToken()
     private var windowActivationObservers: [NSObjectProtocol] = []
     private lazy var systemHotKeyMonitor = FontSizeHotKeyMonitor { [weak self] action in
-        guard let self, self.window?.isKeyWindow == true || self.isForegroundFinderPanel() else { return }
+        guard let self else { return }
+        if action == .find {
+            self.handleFinderSearchShortcut()
+            return
+        }
+        guard self.window?.isKeyWindow == true || self.isForegroundFinderPanel() else { return }
         switch action {
         case .decrease:
             self.adjustFontSize(by: -1)
         case .increase:
             self.adjustFontSize(by: 1)
-        case .find:
-            self.focusSearch()
+        case .find: break
         }
     }
 
@@ -442,32 +524,7 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
             action: #selector(increaseFontSize(_:))
         )
 
-        configureThemeButton(
-            automaticThemeButton,
-            identifier: "automaticTheme",
-            accessibilityLabel: "Use automatic theme",
-            toolTip: "Follow the system appearance",
-            action: #selector(selectAutomaticTheme(_:))
-        )
-        configureThemeButton(
-            lightThemeButton,
-            identifier: "lightTheme",
-            accessibilityLabel: "Use light theme",
-            toolTip: "Always use the light theme",
-            action: #selector(selectLightTheme(_:))
-        )
-        configureThemeButton(
-            darkThemeButton,
-            identifier: "darkTheme",
-            accessibilityLabel: "Use dark theme",
-            toolTip: "Always use the dark theme",
-            action: #selector(selectDarkTheme(_:))
-        )
-
-        let themeControls = NSStackView(views: [lightThemeButton, darkThemeButton, automaticThemeButton])
-        themeControls.orientation = .horizontal
-        themeControls.alignment = .centerY
-        themeControls.spacing = 4
+        configureThemeControl()
 
         let fontControls = NSStackView(views: [decreaseFontButton, increaseFontButton])
         fontControls.orientation = .horizontal
@@ -478,7 +535,7 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
             lineNumbersButton, identifier: "lineNumbers", accessibilityLabel: "Show line numbers",
             toolTip: "Show or hide line numbers", action: #selector(toggleLineNumbers(_:))
         )
-        let controls = NSStackView(views: [fontControls, themeControls, lineNumbersButton, aboutTrigger])
+        let controls = NSStackView(views: [fontControls, themeControl, lineNumbersButton, aboutTrigger])
         controls.translatesAutoresizingMaskIntoConstraints = false
         controls.orientation = .horizontal
         controls.alignment = .centerY
@@ -513,12 +570,6 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
             decreaseFontButton.heightAnchor.constraint(equalToConstant: 24),
             increaseFontButton.widthAnchor.constraint(equalToConstant: 30),
             increaseFontButton.heightAnchor.constraint(equalToConstant: 24),
-            automaticThemeButton.widthAnchor.constraint(equalToConstant: 48),
-            automaticThemeButton.heightAnchor.constraint(equalToConstant: 24),
-            lightThemeButton.widthAnchor.constraint(equalToConstant: 48),
-            lightThemeButton.heightAnchor.constraint(equalToConstant: 24),
-            darkThemeButton.widthAnchor.constraint(equalToConstant: 48),
-            darkThemeButton.heightAnchor.constraint(equalToConstant: 24),
             lineNumbersButton.widthAnchor.constraint(equalToConstant: 30),
             lineNumbersButton.heightAnchor.constraint(equalToConstant: 24),
             separator.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -591,6 +642,12 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         searchField.identifier = NSUserInterfaceItemIdentifier("previewSearch")
         configureSearchField(searchField)
         searchField.toolTip = "Find in preview (⌘F)"
+        // Finder owns this embedded surface; its mirrored field is not
+        // the in-process keyboard editor in the floating preview.
+        searchField.ownsSearchKeyboard = { [weak self] in
+            guard self?.isHostedPreviewVisible == true else { return true }
+            return NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "com.apple.finder"
+        }
         searchField.usesHostedSearch = { [weak self] in self?.isForegroundFinderPanel() ?? false }
         searchField.activateHostedSearch = { [weak self] in self?.showFinderSearchIfNeeded() ?? false }
         searchField.clearHostedSearch = { [weak self] in self?.clearSearchFromControl(nil) }
@@ -603,7 +660,7 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         searchStatus.font = .systemFont(ofSize: 11)
         searchStatus.lineBreakMode = .byTruncatingTail
         searchStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let search = NSStackView(views: [searchField, previousMatchButton, nextMatchButton])
+        let search = NSStackView(views: [searchField.wrapWithFocusDecoration(), previousMatchButton, nextMatchButton])
         search.spacing = 4
         search.alignment = .centerY
         search.translatesAutoresizingMaskIntoConstraints = false
@@ -627,9 +684,56 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         updateSearchControls()
     }
 
-    private func configureSearchField(_ field: NSSearchField) {
+    private func configureThemeControl() {
+        themeControl.identifier = NSUserInterfaceItemIdentifier("previewTheme")
+        themeControl.setAccessibilityLabel("Preview theme")
+        themeControl.controlSize = .small
+        themeControl.segmentStyle = .rounded
+        themeControl.trackingMode = .selectOne
+        themeControl.segmentCount = Self.themeSegments.count
+        themeControl.target = self
+        themeControl.action = #selector(selectThemeSegment(_:))
+        let segments: [(symbol: String?, glyph: String, description: String, toolTip: String)] = [
+            ("sun.max", "☀︎", "Light", "Always use the light theme"),
+            ("moon", "☾", "Dark", "Always use the dark theme"),
+            (nil, "A", "Auto", "Follow the system appearance")
+        ]
+        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        for (index, segment) in segments.enumerated() {
+            let symbol = segment.symbol.flatMap {
+                NSImage(systemSymbolName: $0, accessibilityDescription: segment.description)?
+                    .withSymbolConfiguration(configuration)
+            }
+            let image = symbol ?? Self.themeGlyph(segment.glyph)
+            image.accessibilityDescription = segment.description
+            themeControl.setImage(image, forSegment: index)
+            themeControl.setToolTip(segment.toolTip, forSegment: index)
+            themeControl.setWidth(28, forSegment: index)
+        }
+    }
+
+    private static func themeGlyph(_ text: String) -> NSImage {
+        // Use an image for A as well: AppKit can then announce each segment
+        // consistently, and all three use the same template tint.
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            let glyph = text as NSString
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.black
+            ]
+            let size = glyph.size(withAttributes: attributes)
+            glyph.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2),
+                       withAttributes: attributes)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    private func configureSearchField(_ field: PreviewFindField) {
         field.setAccessibilityLabel("Find in preview")
         field.placeholderString = "Find in preview"
+        field.focusRingType = .none
         field.isEditable = true
         field.isSelectable = true
         field.sendsSearchStringImmediately = true
@@ -832,6 +936,7 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         windowActivationObservers = transitions.map { transition in
             center.addObserver(forName: transition.name, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.updateSearchFocusAppearance()
                     if transition.name == NSWindow.willCloseNotification {
                         self?.setHostedPreviewVisible(false)
                     }
@@ -887,21 +992,15 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     private func refreshSystemHotKeyRegistration() {
         let target = foregroundFinderPreview()
         synchronizeFinderSearch(with: target)
-        let shouldRegister = acceptsSystemHotKeys || target != nil
-        if shouldRegister, !wantsSystemHotKeys || !systemHotKeyMonitor.isRunning {
-            systemHotKeyMonitor.start()
-        } else if !shouldRegister, wantsSystemHotKeys {
-            systemHotKeyMonitor.stop()
-            registeredFinderSearchShortcut = false
+        guard acceptsSystemHotKeys || target != nil else {
+            if systemHotKeyMonitor.isRunning { systemHotKeyMonitor.stop() }
+            return
         }
-        wantsSystemHotKeys = shouldRegister
-        // Do not register Command-F for an inline Finder preview or unrelated
-        // app. A local AppKit host already has its regular key equivalent.
-        let wantsFinderSearch = target != nil && systemHotKeyMonitor.isRunning
-        if wantsFinderSearch != registeredFinderSearchShortcut {
-            let success = systemHotKeyMonitor.setFindEnabled(wantsFinderSearch)
-            registeredFinderSearchShortcut = wantsFinderSearch && success
-        }
+        guard systemHotKeyMonitor.start() else { return }
+        // Finder search is independent of zoom; a conflict on one or even
+        // all of the zoom combinations must not prevent registering ⌘F.
+        systemHotKeyMonitor.setFindEnabled(target != nil)
+        systemHotKeyMonitor.refreshZoomShortcuts()
     }
 
     private func isForegroundFinderPanel() -> Bool {
@@ -996,12 +1095,25 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         return showFinderSearch(attachedTo: target)
     }
 
+    func handleFinderSearchShortcut() {
+        guard let intendedTarget = foregroundFinderPreview() else { return }
+        // Finish dispatching Carbon's shortcut before making the AppKit
+        // panel key. Recheck the target before taking keyboard focus.
+        Task { @MainActor [weak self] in
+            guard let self, let current = self.foregroundFinderPreview(),
+                  current.windowID == intendedTarget.windowID else { return }
+            self.showFinderSearch(attachedTo: current)
+        }
+    }
+
     func synchronizeFinderSearch(with target: FinderPreviewTarget?) {
         guard let attached = finderSearchTarget else { return }
         // The editor never follows a drag or retakes the keyboard when
         // Finder comes forward. Leave the existing query in the toolbar.
         if target?.windowID != attached.windowID || target?.frame != attached.frame {
             releaseFinderSearchFocus()
+        } else {
+            updateSearchFocusAppearance()
         }
     }
 
@@ -1026,50 +1138,68 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
             background.wantsLayer = true
             background.layer?.cornerRadius = 9
             background.layer?.masksToBounds = true
-            let field = NSSearchField()
+            let field = PreviewFindField()
             configureSearchField(field)
+            field.ownsSearchKeyboard = { [weak panel] in panel?.acceptsSearchKeyboard == true }
+            panel.keyAppearanceChanged = { [weak self] in self?.updateSearchFocusAppearance() }
             field.identifier = NSUserInterfaceItemIdentifier("finderPreviewSearchEditor")
             let previous = NSButton(title: "↑", target: nil, action: nil)
             let next = NSButton(title: "↓", target: nil, action: nil)
             configureMatchButton(previous, previous: true, inEditor: true)
             configureMatchButton(next, previous: false, inEditor: true)
-            let controls = NSStackView(views: [field, previous, next])
+            let hint = NSTextField(labelWithString: "↑ ↓ Matches")
+            hint.identifier = NSUserInterfaceItemIdentifier("finderSearchKeyboardHint")
+            hint.setAccessibilityLabel("Up and Down navigate search matches")
+            hint.font = .systemFont(ofSize: 11, weight: .semibold)
+            hint.alignment = .center
+            hint.translatesAutoresizingMaskIntoConstraints = false
+            hint.isHidden = true
+            let controls = NSStackView(views: [field.wrapWithFocusDecoration(), previous, next])
             controls.alignment = .centerY
             controls.spacing = 4
             controls.translatesAutoresizingMaskIntoConstraints = false
             background.addSubview(controls)
+            background.addSubview(hint)
             NSLayoutConstraint.activate([
                 controls.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 8),
-                controls.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -8),
+                controls.trailingAnchor.constraint(equalTo: hint.leadingAnchor, constant: -4),
                 controls.centerYAnchor.constraint(equalTo: background.centerYAnchor),
                 previous.widthAnchor.constraint(equalToConstant: 25),
-                next.widthAnchor.constraint(equalToConstant: 25)
+                next.widthAnchor.constraint(equalToConstant: 25),
+                hint.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -8),
+                hint.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+                hint.widthAnchor.constraint(equalToConstant: 75)
             ])
             panel.contentView = background
             panel.initialFirstResponder = field
-            panel.handleKeyDown = { [weak self, weak panel, weak field] event in
-                guard let self, let panel, let field, panel.isVisible,
-                      let editor = field.currentEditor(), panel.firstResponder === editor else { return false }
+            panel.handleKeyDown = { [weak self, weak field] event in
+                guard let self, let field else { return false }
                 return self.handleSearchNavigationKey(event, field: field)
             }
             finderSearchPanel = panel
             finderSearchField = field
+            finderSearchKeyboardHint = hint
             editorPreviousMatchButton = previous
             editorNextMatchButton = next
             updateSearchControls()
         }
         guard let panel = finderSearchPanel, let field = finderSearchField else { return false }
+        panel.acceptsSearchKeyboard = true  // Only an explicit search action arms keyboard navigation.
         let origin = finderSearchPanelOrigin(target.frame)
         if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
         if !panel.isVisible || !panel.isKeyWindow {
             if field.stringValue != searchQuery { field.stringValue = searchQuery }
             panel.appearance = appearance
             panel.makeKeyAndOrderFront(nil)
+            // Finder owns the host window. Order the nonactivating editor
+            // above it only on an explicit search action.
+            if panel.isKeyWindow { panel.orderFrontRegardless() }
             PreviewPerformance.event("FinderSearchPanelOpened")
         }
         if field.currentEditor() == nil || panel.firstResponder !== field.currentEditor() {
             field.selectText(nil)
         }
+        updateSearchFocusAppearance()
         return true
     }
 
@@ -1082,8 +1212,21 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
 
     func releaseFinderSearchFocus() {
         finderSearchTarget = nil
-        guard let panel = finderSearchPanel, panel.isVisible else { return }
-        panel.orderOut(nil)
+        finderSearchPanel?.acceptsSearchKeyboard = false
+        if finderSearchPanel?.isVisible == true { finderSearchPanel?.orderOut(nil) }
+        updateSearchFocusAppearance()
+    }
+
+    private func updateSearchFocusAppearance() {
+        let hostedEditorFocused = finderSearchTarget != nil && finderSearchField?.showsKeyboardFocusOutline == true
+        // The Finder toolbar is the visible search surface even when the
+        // separate key editor belongs to another window. Reflect the
+        // editor's real focus here without routing any keys to this field.
+        searchField.mirrorsHostedEditorFocus = hostedEditorFocused
+        searchField.updateFocusAppearance()
+        finderSearchField?.updateFocusAppearance()
+        finderSearchKeyboardHint?.isHidden = !hostedEditorFocused || searchQuery.isEmpty
+        updateSearchStatus()
     }
 
     private func dismissSearchEditing() {
@@ -1115,9 +1258,9 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         }
     }
 
-    private func handleSearchNavigationKey(_ event: NSEvent, field: NSSearchField) -> Bool {
+    private func handleSearchNavigationKey(_ event: NSEvent, field: PreviewFindField) -> Bool {
         let excluded: NSEvent.ModifierFlags = [.shift, .control, .option, .command]
-        guard !searchQuery.isEmpty, event.modifierFlags.intersection(excluded).isEmpty,
+        guard field.showsKeyboardFocusOutline, !searchQuery.isEmpty, event.modifierFlags.intersection(excluded).isEmpty,
               (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
         switch event.charactersIgnoringModifiers {
         case "\u{F700}": goToPreviousMatch(nil)
@@ -1131,10 +1274,16 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         guard let field = notification.object as? NSSearchField,
               field === searchField || field === finderSearchField,
               let editor = field.currentEditor() as? NSTextView else { return }
+        updateSearchFocusAppearance()
         editor.isAutomaticQuoteSubstitutionEnabled = false
         editor.isAutomaticDashSubstitutionEnabled = false
         editor.isAutomaticTextReplacementEnabled = false
         editor.isAutomaticSpellingCorrectionEnabled = false
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard notification.object is PreviewFindField else { return }
+        updateSearchFocusAppearance()
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -1148,7 +1297,8 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     }
 
     func control(_ control: NSControl, textView fieldEditor: NSTextView, doCommandBy command: Selector) -> Bool {
-        guard control === searchField || control === finderSearchField, !fieldEditor.hasMarkedText() else { return false }
+        guard let field = control as? PreviewFindField, field === searchField || field === finderSearchField,
+              field.showsKeyboardFocusOutline, !fieldEditor.hasMarkedText() else { return false }
         switch command {
         case #selector(NSResponder.moveUp(_:)) where !searchQuery.isEmpty: goToPreviousMatch(nil)
         case #selector(NSResponder.moveDown(_:)) where !searchQuery.isEmpty,
@@ -1185,6 +1335,7 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         cancelSearchReveal()
         if searchQuery.isEmpty { searchAnchor = searchOffsetAtTop() }
         searchQuery = query
+        updateSearchFocusAppearance()
         searchMatch = nil
         paintSearchMatch()
         scheduleSearch(startingAt: searchAnchor, delay: .milliseconds(90))
@@ -1245,24 +1396,38 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         nextMatchButton.isEnabled = searchNeighbors?.next != nil
         editorPreviousMatchButton?.isEnabled = previousMatchButton.isEnabled
         editorNextMatchButton?.isEnabled = nextMatchButton.isEnabled
-        if searchQuery.isEmpty || searchMatch != nil {
-            searchStatus.stringValue = ""
+        updateSearchStatus()
+    }
+
+    private func updateSearchStatus() {
+        let status: String
+        if searchQuery.isEmpty {
+            status = searchField.mirrorsHostedEditorFocus ? "Search active" : ""
+        } else if searchMatch != nil {
+            status = searchField.mirrorsHostedEditorFocus ? "↑ ↓ Matches" : ""
         } else if searchQuery.utf16.count > PreviewTextSearch.maximumQueryLength {
-            searchStatus.stringValue = "Search text too long"
+            status = "Search text too long"
         } else if searchTask != nil || !searchSourceComplete {
-            searchStatus.stringValue = "Searching…"
+            status = "Searching…"
         } else {
-            searchStatus.stringValue = "No matches"
+            status = "No matches"
         }
+        if searchStatus.stringValue != status { searchStatus.stringValue = status }
     }
 
     @objc private func goToPreviousMatch(_ sender: NSButton?) {
-        if sender === previousMatchButton { releaseFinderSearchFocus() }
+        if sender != nil { releaseSearchEditorAfterClick() }
         goToMatch(searchNeighbors?.previous)
     }
     @objc private func goToNextMatch(_ sender: NSButton?) {
-        if sender === nextMatchButton { releaseFinderSearchFocus() }
+        if sender != nil { releaseSearchEditorAfterClick() }
         goToMatch(searchNeighbors?.next)
+    }
+
+    private func releaseSearchEditorAfterClick() {
+        releaseFinderSearchFocus()
+        if isEditingSearch { window?.makeFirstResponder(textView) }
+        updateSearchFocusAppearance()
     }
 
     private func goToMatch(_ match: NSRange?) {
@@ -2154,16 +2319,10 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
         adjustFontSize(by: 1)
     }
 
-    @objc private func selectAutomaticTheme(_ sender: Any?) {
-        setThemePreference(.automatic)
-    }
-
-    @objc private func selectLightTheme(_ sender: Any?) {
-        setThemePreference(.light)
-    }
-
-    @objc private func selectDarkTheme(_ sender: Any?) {
-        setThemePreference(.dark)
+    @objc private func selectThemeSegment(_ sender: NSSegmentedControl) {
+        let segment = sender.selectedSegment
+        guard Self.themeSegments.indices.contains(segment) else { return }
+        setThemePreference(Self.themeSegments[segment])
     }
 
     func setThemePreference(_ preference: PreviewThemePreference, persist: Bool = true) {
@@ -2489,14 +2648,7 @@ final class CodePreviewView: NSView, NSSearchFieldDelegate {
     }
 
     private func updateThemeButtonState() {
-        updateThemeButton(automaticThemeButton, isSelected: themePreference == .automatic)
-        updateThemeButton(lightThemeButton, isSelected: themePreference == .light)
-        updateThemeButton(darkThemeButton, isSelected: themePreference == .dark)
-    }
-
-    private func updateThemeButton(_ button: NSButton, isSelected: Bool) {
-        button.state = isSelected ? .on : .off
-        button.font = NSFont.systemFont(ofSize: 11, weight: isSelected ? .bold : .medium)
+        themeControl.selectedSegment = Self.themeSegments.firstIndex(of: themePreference) ?? 2
     }
 
     override func viewDidChangeEffectiveAppearance() {

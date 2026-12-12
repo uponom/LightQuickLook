@@ -13,23 +13,28 @@ private final class CarbonCallbackContext: @unchecked Sendable {
 
 private final class CarbonRegistrationState: @unchecked Sendable {
     var eventHandler: EventHandlerRef?
-    var hotKeys: [EventHotKeyRef] = []
-    var findHotKey: EventHotKeyRef?
+    var zoomHotKeys: [FontSizeHotKeyMonitor.Shortcut: () -> Void] = [:]
+    var releaseFindHotKey: (() -> Void)?
 }
 
 @MainActor
 final class FontSizeHotKeyMonitor {
-    enum Action: UInt32, Equatable {
+    enum Action: UInt32, Hashable {
         case decrease = 1
         case increase = 2
         case find = 3
     }
 
-    struct Shortcut: Equatable {
+    struct Shortcut: Hashable {
         let action: Action
         let keyCode: UInt32
         let modifiers: UInt32
         let identifier: UInt32
+    }
+
+    struct RegistrationAttempt {
+        let status: OSStatus
+        let release: (() -> Void)?
     }
 
     static let signature: OSType = 0x4C_51_4C_4B // LQLK
@@ -74,14 +79,20 @@ final class FontSizeHotKeyMonitor {
 
     private let registration = CarbonRegistrationState()
     private let actionHandler: (Action) -> Void
+    private let registerShortcut: (Shortcut) -> RegistrationAttempt
+    private var lastZoomAttempt: ContinuousClock.Instant?
+    private var lastFindAttempt: ContinuousClock.Instant?
+    private var findStatus: OSStatus?
 
     private(set) var registrationStatuses: [OSStatus] = []
 
     var isRunning: Bool {
-        registration.eventHandler != nil && registration.hotKeys.count == Self.shortcuts.count
+        registration.eventHandler != nil
     }
 
-    init(actionHandler: @escaping (Action) -> Void) {
+    init(registerShortcut: ((Shortcut) -> RegistrationAttempt)? = nil,
+         actionHandler: @escaping (Action) -> Void) {
+        self.registerShortcut = registerShortcut ?? Self.registerCarbonShortcut
         self.actionHandler = actionHandler
     }
 
@@ -109,43 +120,62 @@ final class FontSizeHotKeyMonitor {
             return false
         }
         registration.eventHandler = installedHandler
-
-        registrationStatuses = Self.shortcuts.map(register)
-        guard registration.hotKeys.count == Self.shortcuts.count else {
-            Self.logger.error(
-                "Unable to register every font-size hotkey. Statuses: \(self.registrationStatuses.description, privacy: .public)"
-            )
-            stop(preservingStatuses: true)
-            return false
-        }
-
-        Self.logger.info("Registered Command-minus and Command-plus font-size hotkeys")
         return true
     }
 
+    func refreshZoomShortcuts() {
+        let now = ContinuousClock.now
+        guard isRunning, registration.zoomHotKeys.count < Self.shortcuts.count,
+              lastZoomAttempt.map({ $0.duration(to: now) >= .seconds(1) }) ?? true else { return }
+        lastZoomAttempt = now
+        let statuses = Self.shortcuts.map { shortcut -> OSStatus in
+            if registration.zoomHotKeys[shortcut] != nil { return noErr }
+            let attempt = registerShortcut(shortcut)
+            registration.zoomHotKeys[shortcut] = attempt.release
+            return attempt.status
+        }
+        if statuses != registrationStatuses, registration.zoomHotKeys.count < Self.shortcuts.count {
+            Self.logger.error(
+                "Some font-size hotkeys are unavailable. Statuses: \(statuses.description, privacy: .public)"
+            )
+        }
+        registrationStatuses = statuses
+    }
+
     func stop() {
-        stop(preservingStatuses: false)
+        setFindEnabled(false)
+        for release in registration.zoomHotKeys.values { release() }
+        registration.zoomHotKeys.removeAll()
+        if let eventHandler = registration.eventHandler {
+            RemoveEventHandler(eventHandler)
+            registration.eventHandler = nil
+        }
+        lastZoomAttempt = nil
+        registrationStatuses = []
     }
 
     @discardableResult
     func setFindEnabled(_ enabled: Bool) -> Bool {
         if !enabled {
-            if let findHotKey = registration.findHotKey { UnregisterEventHotKey(findHotKey) }
-            registration.findHotKey = nil
+            registration.releaseFindHotKey?()
+            registration.releaseFindHotKey = nil
+            lastFindAttempt = nil
+            findStatus = nil
             return true
         }
-        guard registration.findHotKey == nil else { return true }
-        guard registration.eventHandler != nil else { return false }
-        let shortcut = Self.findShortcut
-        let status = RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers,
-                                       EventHotKeyID(signature: Self.signature, id: shortcut.identifier),
-                                       GetApplicationEventTarget(), OptionBits(kEventHotKeyNoOptions), &registration.findHotKey)
-        if status != noErr {
-            Self.logger.error("Unable to register Command-F for Quick Look: \(status)")
-        } else {
+        if registration.releaseFindHotKey != nil { return true }
+        let now = ContinuousClock.now
+        guard isRunning, lastFindAttempt.map({ $0.duration(to: now) >= .seconds(1) }) ?? true else { return false }
+        lastFindAttempt = now
+        let attempt = registerShortcut(Self.findShortcut)
+        registration.releaseFindHotKey = attempt.release
+        if attempt.release != nil {
             Self.logger.info("Registered Command-F for Quick Look")
+        } else if attempt.status != findStatus {
+            Self.logger.error("Unable to register Command-F for Quick Look: \(attempt.status)")
         }
-        return status == noErr && registration.findHotKey != nil
+        findStatus = attempt.status
+        return attempt.release != nil
     }
 
     @discardableResult
@@ -155,7 +185,7 @@ final class FontSizeHotKeyMonitor {
         return true
     }
 
-    private func register(_ shortcut: Shortcut) -> OSStatus {
+    private static func registerCarbonShortcut(_ shortcut: Shortcut) -> RegistrationAttempt {
         var hotKey: EventHotKeyRef?
         let status = RegisterEventHotKey(
             shortcut.keyCode,
@@ -165,10 +195,8 @@ final class FontSizeHotKeyMonitor {
             OptionBits(kEventHotKeyNoOptions),
             &hotKey
         )
-        if status == noErr, let hotKey {
-            registration.hotKeys.append(hotKey)
-        }
-        return status
+        guard status == noErr, let hotKey else { return RegistrationAttempt(status: status, release: nil) }
+        return RegistrationAttempt(status: status, release: { UnregisterEventHotKey(hotKey) })
     }
 
     private func handle(event: EventRef) -> OSStatus {
@@ -189,27 +217,9 @@ final class FontSizeHotKeyMonitor {
         return noErr
     }
 
-    private func stop(preservingStatuses: Bool) {
-        setFindEnabled(false)
-        for hotKey in registration.hotKeys {
-            UnregisterEventHotKey(hotKey)
-        }
-        registration.hotKeys.removeAll()
-
-        if let eventHandler = registration.eventHandler {
-            RemoveEventHandler(eventHandler)
-            registration.eventHandler = nil
-        }
-        if !preservingStatuses {
-            registrationStatuses = []
-        }
-    }
-
     deinit {
-        if let findHotKey = registration.findHotKey { UnregisterEventHotKey(findHotKey) }
-        for hotKey in registration.hotKeys {
-            UnregisterEventHotKey(hotKey)
-        }
+        registration.releaseFindHotKey?()
+        for release in registration.zoomHotKeys.values { release() }
         if let eventHandler = registration.eventHandler {
             RemoveEventHandler(eventHandler)
         }

@@ -17,6 +17,13 @@ private final class SearchStorageEditRecorder: NSObject {
     }
 }
 
+@MainActor
+private final class SimulatedKeySearchWindow: NSWindow {
+    // XCTest does not own the active app. This test injects local key
+    // events and simulates the key-window status a real host would have.
+    override var isKeyWindow: Bool { true }
+}
+
 final class LanguageAndDecoderTests: XCTestCase {
     @MainActor
     func testToolbarOrderAndAboutCardHover() async throws {
@@ -24,7 +31,7 @@ final class LanguageAndDecoderTests: XCTestCase {
         view.layoutSubtreeIfNeeded()
         let views = descendants(of: NSView.self, in: view)
         let order = ["previewSearch", "previousSearchMatch", "nextSearchMatch", "decreaseFontSize",
-                     "increaseFontSize", "lightTheme", "darkTheme", "automaticTheme", "lineNumbers", "aboutTrigger"]
+                     "increaseFontSize", "previewTheme", "lineNumbers", "aboutTrigger"]
         let controls = try order.map { identifier in
             try XCTUnwrap(views.first { $0.identifier?.rawValue == identifier })
         }
@@ -138,74 +145,58 @@ final class LanguageAndDecoderTests: XCTestCase {
     }
 
     @MainActor
-    func testThemeButtonsSwitchAndPersistTheSelectedTheme() throws {
+    func testThemeSegmentsAreCompactAccessibleAndPersistTheSelection() throws {
         let suiteName = "io.github.uponom.LightQuickLook.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let view = CodePreviewView(
-            frame: NSRect(x: 0, y: 0, width: 800, height: 500),
-            userDefaults: defaults
-        )
+        let frame = NSRect(x: 0, y: 0, width: 520, height: 500)
+        let view = CodePreviewView(frame: frame, userDefaults: defaults)
         view.appearance = NSAppearance(named: .darkAqua)
         view.viewDidChangeEffectiveAppearance()
+        view.layoutSubtreeIfNeeded()
 
-        let buttons = descendants(of: NSButton.self, in: view)
-        let automatic = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "automaticTheme" })
-        let light = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "lightTheme" })
-        let dark = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "darkTheme" })
+        let control = try XCTUnwrap(descendants(of: NSSegmentedControl.self, in: view).first)
+        let search = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
         let scrollView = try XCTUnwrap(descendants(of: NSScrollView.self, in: view).first)
         let textView = try XCTUnwrap(scrollView.documentView as? NSTextView)
-
-        func isBold(_ button: NSButton) -> Bool {
-            button.font?.fontDescriptor.symbolicTraits.contains(.bold) == true
+        XCTAssertEqual(control.identifier?.rawValue, "previewTheme")
+        XCTAssertEqual(control.segmentCount, 3)
+        XCTAssertEqual(control.trackingMode, .selectOne)
+        XCTAssertEqual((0..<3).map { control.image(forSegment: $0)?.accessibilityDescription }, ["Light", "Dark", "Auto"])
+        XCTAssertEqual((0..<3).map { control.toolTip(forSegment: $0) },
+                       ["Always use the light theme", "Always use the dark theme", "Follow the system appearance"])
+        XCTAssertLessThan(control.frame.width, 120, "Use substantially less than the original 152 pt button group")
+        XCTAssertLessThan(search.convert(search.bounds, to: view).maxX,
+                          control.convert(control.bounds, to: view).minX)
+        let action = try XCTUnwrap(control.action)
+        func choose(_ segment: Int) {
+            control.selectedSegment = segment
+            XCTAssertTrue(NSApp.sendAction(action, to: control.target, from: control))
+            XCTAssertEqual((0..<3).filter { control.isSelected(forSegment: $0) }, [segment])
         }
-
         XCTAssertEqual(view.themePreference, .automatic)
-        XCTAssertEqual(automatic.state, .on)
-        XCTAssertTrue(isBold(automatic))
-        XCTAssertFalse(isBold(light))
-        XCTAssertFalse(isBold(dark))
+        XCTAssertEqual(control.selectedSegment, 2)
         XCTAssertEqual(nsColorHex(textView.backgroundColor), VSCode2026Theme.dark.background.hex)
 
-        light.performClick(nil)
+        choose(0)
         XCTAssertEqual(view.themePreference, .light)
         XCTAssertEqual(view.appearance?.name, .aqua)
-        XCTAssertEqual(light.state, .on)
-        XCTAssertEqual(automatic.state, .off)
-        XCTAssertEqual(dark.state, .off)
-        XCTAssertTrue(isBold(light))
-        XCTAssertFalse(isBold(automatic))
-        XCTAssertFalse(isBold(dark))
         XCTAssertEqual(nsColorHex(textView.backgroundColor), VSCode2026Theme.light.background.hex)
 
-        dark.performClick(nil)
+        choose(1)
         XCTAssertEqual(view.appearance?.name, .darkAqua)
-        XCTAssertTrue(isBold(dark))
-        XCTAssertFalse(isBold(automatic))
-        XCTAssertFalse(isBold(light))
         XCTAssertEqual(defaults.string(forKey: CodePreviewView.themePreferenceDefaultsKey), "dark")
         XCTAssertEqual(nsColorHex(textView.backgroundColor), VSCode2026Theme.dark.background.hex)
 
-        let restoredView = CodePreviewView(
-            frame: NSRect(x: 0, y: 0, width: 800, height: 500),
-            userDefaults: defaults
-        )
+        let restoredView = CodePreviewView(frame: frame, userDefaults: defaults)
         XCTAssertEqual(restoredView.themePreference, .dark)
-        let restoredDark = try XCTUnwrap(
-            descendants(of: NSButton.self, in: restoredView).first {
-                $0.identifier?.rawValue == "darkTheme"
-            }
-        )
-        XCTAssertEqual(restoredDark.state, .on)
-        XCTAssertTrue(isBold(restoredDark))
+        let restored = try XCTUnwrap(descendants(of: NSSegmentedControl.self, in: restoredView).first)
+        XCTAssertEqual(restored.selectedSegment, 1)
 
-        automatic.performClick(nil)
+        choose(2)
         XCTAssertNil(view.appearance)
-        XCTAssertTrue(isBold(automatic))
-        XCTAssertFalse(isBold(light))
-        XCTAssertFalse(isBold(dark))
         XCTAssertEqual(defaults.string(forKey: CodePreviewView.themePreferenceDefaultsKey), "automatic")
     }
 
@@ -970,6 +961,64 @@ final class LanguageAndDecoderTests: XCTestCase {
     }
 
     @MainActor
+    func testFinderCommandFOpensHighlightedEditorEvenWhenZoomShortcutsAreTaken() async throws {
+        let frame = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let view = CodePreviewView(frame: frame)
+        let host = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        host.contentView = view
+        let target = CodePreviewView.FinderPreviewTarget(windowID: 1, frame: frame)
+        var foreground: CodePreviewView.FinderPreviewTarget? = target
+        view.finderPreviewTargetProvider = { foreground }
+        var registered: [FontSizeHotKeyMonitor.Shortcut] = []
+        var releasedFind = false
+        let monitor = FontSizeHotKeyMonitor(registerShortcut: { shortcut in
+            registered.append(shortcut)
+            if shortcut.action == .find {
+                return .init(status: noErr, release: { releasedFind = true })
+            }
+            return .init(status: OSStatus(eventHotKeyExistsErr), release: nil)
+        }) { action in
+            if action == .find { view.handleFinderSearchShortcut() }
+        }
+        defer { monitor.stop(); view.endSearch(); host.orderOut(nil); host.contentView = NSView() }
+        XCTAssertTrue(monitor.start())
+        monitor.refreshZoomShortcuts()
+        XCTAssertEqual(monitor.registrationStatuses, [OSStatus](repeating: OSStatus(eventHotKeyExistsErr), count: 3))
+        XCTAssertTrue(monitor.setFindEnabled(true))
+        XCTAssertEqual(registered.last, FontSizeHotKeyMonitor.findShortcut)
+        let signature = FontSizeHotKeyMonitor.signature
+        let find = FontSizeHotKeyMonitor.findShortcut.identifier
+
+        XCTAssertTrue(monitor.route(signature: signature, identifier: find))
+        foreground = .init(windowID: 2, frame: frame)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(NSApp.windows.contains { $0.title == "Find in LightQuickLook" && $0.isVisible },
+                       "A queued shortcut must not open over another foreground preview")
+        foreground = target
+        XCTAssertTrue(monitor.route(signature: signature, identifier: find))
+        try await waitForSearch { NSApp.windows.contains { $0.title == "Find in LightQuickLook" && $0.isVisible } }
+        let panel = try XCTUnwrap(NSApp.windows.first { $0.title == "Find in LightQuickLook" && $0.isVisible })
+        let field = try XCTUnwrap(descendants(of: PreviewFindField.self, in: try XCTUnwrap(panel.contentView)).first)
+        XCTAssertEqual(field.stringValue, "", "The first Command-F highlights even an empty editor")
+        XCTAssertTrue(field.showsKeyboardFocusOutline)
+        XCTAssertFalse(try XCTUnwrap(field.focusDecoration).isHidden)
+        let toolbar = try XCTUnwrap(descendants(of: PreviewFindField.self, in: view).first)
+        let toolbarDecoration = try XCTUnwrap(toolbar.focusDecoration)
+        let toolbarStatus = try XCTUnwrap(descendants(of: NSTextField.self, in: view)
+            .first { $0.identifier?.rawValue == "previewSearchStatus" })
+        XCTAssertFalse(toolbar.showsKeyboardFocusOutline, "Finder's toolbar is a mirror, not a second key editor")
+        XCTAssertFalse(toolbarDecoration.isHidden, "The Finder-visible field must show focus after ⌘F")
+        XCTAssertEqual(toolbarStatus.stringValue, "Search active")
+        toolbar.updateFocusAppearance()
+        XCTAssertFalse(toolbarDecoration.isHidden, "Repainting the host must preserve the mirrored indication")
+        view.releaseFinderSearchFocus()
+        XCTAssertTrue(toolbarDecoration.isHidden)
+        XCTAssertEqual(toolbarStatus.stringValue, "")
+        monitor.stop()
+        XCTAssertTrue(releasedFind)
+    }
+
+    @MainActor
     func testWindowKeyboardMonitorFiltersZoomShortcutForPreviewWindow() throws {
         let view = CodePreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         let window = NSWindow(
@@ -1056,7 +1105,7 @@ final class LanguageAndDecoderTests: XCTestCase {
     func testPreviewSearchKeyboardRoutingAndRapidEdits() async throws {
         let rect = NSRect(x: 0, y: 0, width: 800, height: 480)
         let view = CodePreviewView(frame: rect)
-        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let window = SimulatedKeySearchWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = view
         window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil); window.contentView = NSView() }
@@ -1122,11 +1171,24 @@ final class LanguageAndDecoderTests: XCTestCase {
         XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
         XCTAssertTrue(panel.canBecomeKey)
         let content = try XCTUnwrap(panel.contentView)
-        let input = try XCTUnwrap(descendants(of: NSSearchField.self, in: content).first)
+        let input = try XCTUnwrap(descendants(of: PreviewFindField.self, in: content).first)
+        let hint = try XCTUnwrap(descendants(of: NSTextField.self, in: content)
+            .first { $0.identifier?.rawValue == "finderSearchKeyboardHint" })
         let editor = try XCTUnwrap(input.currentEditor() as? NSTextView)
-        let inline = try XCTUnwrap(descendants(of: NSSearchField.self, in: view).first)
+        let inline = try XCTUnwrap(descendants(of: PreviewFindField.self, in: view).first)
         XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertTrue(input.showsKeyboardFocusOutline, "Highlight the editor even before the first character")
+        let decoration = try XCTUnwrap(input.focusDecoration)
+        XCTAssertFalse(decoration.isHidden)
+        let fill = try XCTUnwrap(decoration.layer?.backgroundColor)
+        XCTAssertTrue(decoration.superview === input.superview)
+        XCTAssertNil(decoration.hitTest(.zero), "The indicator must not intercept clicks on the search field")
+        XCTAssertTrue(hint.isHidden, "There are no keyboard matches to navigate without a query")
+        XCTAssertFalse(inline.showsKeyboardFocusOutline, "The mirrored toolbar field is not the keyboard editor")
+        XCTAssertFalse(try XCTUnwrap(inline.focusDecoration).isHidden, "Finder's field mirrors the actual editor")
         XCTAssertFalse(hostedWindow.firstResponder === editor)
+        content.layoutSubtreeIfNeeded()
+        let initialFieldFrame = input.frame
         for (char, code): (String, UInt16) in [("z", 6), ("e", 14), ("b", 11), ("r", 15), ("a", 0)] {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                                                       timestamp: 0, windowNumber: panel.windowNumber, context: nil,
@@ -1136,6 +1198,15 @@ final class LanguageAndDecoderTests: XCTestCase {
         }
         XCTAssertEqual(editor.string, "zebra")
         XCTAssertEqual(inline.stringValue, "zebra")
+        XCTAssertEqual(hint.stringValue, "↑ ↓ Matches")
+        XCTAssertFalse(hint.isHidden)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(input.frame, initialFieldFrame, "Showing the hint must not move or resize the field")
+        input.needsDisplay = true
+        input.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(decoration.isHidden, "AppKit redrawing the field must not remove the indicator")
+        XCTAssertEqual(decoration.layer?.backgroundColor, fill)
         let first = NSRange(location: 6, length: 5)
         try await waitForSearch { view.searchMatch == first }
         let next = try XCTUnwrap(descendants(of: NSButton.self, in: content).first { $0.identifier?.rawValue == "editor-nextSearchMatch" })
@@ -1143,7 +1214,17 @@ final class LanguageAndDecoderTests: XCTestCase {
         try await waitForSearch { next.isEnabled }
         next.performClick(nil)
         XCTAssertEqual(view.searchMatch, NSRange(location: 20, length: 5))
-        XCTAssertTrue(panel.firstResponder === editor, "Mouse navigation must leave the panel's editor focused")
+        XCTAssertFalse(panel.isVisible, "A mouse navigation step releases the keyboard editor")
+        XCTAssertTrue(decoration.isHidden)
+        XCTAssertTrue(hint.isHidden)
+        XCTAssertTrue(try XCTUnwrap(inline.focusDecoration).isHidden)
+        XCTAssertEqual(inline.stringValue, "zebra")
+        XCTAssertFalse(view.control(input, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:))),
+                       "The closed editor must not claim a keyboard arrow")
+        view.synchronizeFinderSearch(with: target)
+        XCTAssertFalse(panel.isVisible, "A matching foreground check must not rearm the editor")
+        XCTAssertTrue(view.showFinderSearch(attachedTo: target))
+        XCTAssertFalse(decoration.isHidden, "Explicitly reentering the editor restores the focus cue")
         try await waitForSearch { previous.isEnabled && !next.isEnabled }
         func arrow(_ character: String, _ keyCode: Int, modifiers: NSEvent.ModifierFlags = [.function, .numericPad]) throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
@@ -1165,6 +1246,10 @@ final class LanguageAndDecoderTests: XCTestCase {
         let action = try XCTUnwrap(cancel.action)
         XCTAssertTrue(NSApp.sendAction(action, to: cancel.target, from: cancel))
         XCTAssertFalse(panel.isVisible, "Cancel must give the keyboard back to Finder")
+        XCTAssertFalse(input.showsKeyboardFocusOutline)
+        XCTAssertFalse(inline.showsKeyboardFocusOutline)
+        XCTAssertTrue(decoration.isHidden)
+        XCTAssertTrue(hint.isHidden)
         XCTAssertEqual(editor.string, "")
         XCTAssertEqual(inline.stringValue, "")
         XCTAssertNil(view.searchMatch)
@@ -1173,10 +1258,19 @@ final class LanguageAndDecoderTests: XCTestCase {
         view.synchronizeFinderSearch(with: target)
         XCTAssertFalse(panel.isVisible, "The same foreground preview must not reopen an editor after clearing")
         XCTAssertTrue(view.showFinderSearch(attachedTo: target))
+        XCTAssertTrue(input.showsKeyboardFocusOutline)
+        XCTAssertFalse(decoration.isHidden)
+        XCTAssertTrue(hint.isHidden)
         let reopened = try XCTUnwrap(input.currentEditor() as? NSTextView)
         reopened.insertText("zebra", replacementRange: NSRange(location: 0, length: 0))
         try await waitForSearch { next.isEnabled }
         XCTAssertEqual(view.searchMatch, first, "Search works again after explicitly reopening the editor")
+        panel.resignKey()
+        panel.becomeKey()
+        XCTAssertTrue(decoration.isHidden, "A passive AppKit key-window transition must not rearm the cue")
+        XCTAssertTrue(hint.isHidden)
+        try await waitForSearch { !panel.isVisible }
+        XCTAssertEqual(inline.stringValue, "zebra", "Passive focus loss does not clear the query")
         view.endSearch()
         XCTAssertFalse(panel.isVisible)
         XCTAssertEqual(inline.stringValue, "")
